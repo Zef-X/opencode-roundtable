@@ -155,57 +155,79 @@ try {
     "chorus-integrator",
     "chorus-curator",
   ];
+  const validateAgents = (agents) => {
+    const ids = agents.map((agent) => agent.id);
+    const missing = expected.filter((id) => !ids.includes(id));
+    if (missing.length > 0) {
+      return `Missing agents: ${missing.join(", ")}\nGot: ${ids.join(", ")}`;
+    }
+    const skeptic = agents.find((agent) => agent.id === "roundtable-skeptic");
+    if (skeptic?.mode !== "subagent") {
+      return `roundtable-skeptic mode is ${skeptic?.mode}`;
+    }
+    if (!String(skeptic?.system ?? "").includes("`subagent`")) {
+      return "V2 system prompt was not adapted for the subagent tool";
+    }
+    const hasRule = (action, effect) =>
+      (skeptic?.permissions ?? []).some(
+        (rule) => rule.action === action && rule.resource === "*" && rule.effect === effect,
+      );
+    if (!hasRule("shell", "allow") || !hasRule("subagent", "allow") || !hasRule("external_directory", "allow")) {
+      return "Default V2 research/shell permissions missing";
+    }
+    if (hasRule("edit", "allow")) {
+      return "edit should be opt-in by default";
+    }
+    const shellRules = skeptic.permissions.filter(
+      (rule) => rule.action === "shell" && rule.resource === "*",
+    );
+    const lastShellRule = shellRules.at(-1);
+    if (lastShellRule?.effect !== "deny") {
+      return `User shell permission override did not win: ${JSON.stringify(lastShellRule)}`;
+    }
+    if (skeptic.permissions.some((rule) => rule.action === "*" && rule.effect === "allow")) {
+      return "V2 base policy was not stripped";
+    }
+    return null;
+  };
+
   let agents = [];
+  let lastValidation = "No agents reported";
+  let lastFetchError;
   for (let attempt = 0; attempt < 100; attempt++) {
-    agents = await getAgents();
-    if (expected.every((id) => agents.some((agent) => agent.id === id))) break;
+    try {
+      agents = await getAgents();
+      lastFetchError = undefined;
+      const validation = validateAgents(agents);
+      if (validation === null) break;
+      lastValidation = validation;
+    } catch (error) {
+      lastFetchError = error;
+    }
     if (spawnError || child.exitCode !== null) break;
     await sleep(200);
   }
   if (spawnError) {
     throw new Error(`V2 server failed: ${spawnError.message}`);
   }
+  if (lastFetchError) {
+    throw new Error(`Failed to read V2 agents: ${lastFetchError.message}\n${logs.join("")}`);
+  }
+  const validation = validateAgents(agents);
+  if (validation !== null) {
+    throw new Error(validation || lastValidation);
+  }
   const ids = agents.map((agent) => agent.id);
-  const missing = expected.filter((id) => !ids.includes(id));
-  if (missing.length > 0) {
-    throw new Error(`Missing agents: ${missing.join(", ")}\nGot: ${ids.join(", ")}`);
-  }
-
-  const skeptic = agents.find((agent) => agent.id === "roundtable-skeptic");
-  if (skeptic?.mode !== "subagent") {
-    throw new Error(`roundtable-skeptic mode is ${skeptic?.mode}`);
-  }
-  if (!String(skeptic?.system ?? "").includes("`subagent`")) {
-    throw new Error("V2 system prompt was not adapted for the subagent tool");
-  }
-  const hasRule = (action, effect) =>
-    (skeptic?.permissions ?? []).some(
-      (rule) => rule.action === action && rule.resource === "*" && rule.effect === effect,
-    );
-  if (!hasRule("shell", "allow") || !hasRule("subagent", "allow") || !hasRule("external_directory", "allow")) {
-    throw new Error("Default V2 research/shell permissions missing");
-  }
-  if (hasRule("edit", "allow")) {
-    throw new Error("edit should be opt-in by default");
-  }
-  const shellRules = skeptic.permissions.filter(
-    (rule) => rule.action === "shell" && rule.resource === "*",
-  );
-  const lastShellRule = shellRules.at(-1);
-  if (lastShellRule?.effect !== "deny") {
-    throw new Error(
-      `User shell permission override did not win: ${JSON.stringify(lastShellRule)}`,
-    );
-  }
-  if (skeptic.permissions.some((rule) => rule.action === "*" && rule.effect === "allow")) {
-    throw new Error("V2 base policy was not stripped");
-  }
 
   let tools;
   for (let attempt = 0; attempt < 100; attempt++) {
     if (fs.existsSync(toolsFile)) {
-      tools = JSON.parse(fs.readFileSync(toolsFile, "utf8"));
-      break;
+      try {
+        tools = JSON.parse(fs.readFileSync(toolsFile, "utf8"));
+        break;
+      } catch {
+        /* wait for a complete write */
+      }
     }
     if (spawnError || child.exitCode !== null) break;
     await sleep(100);
@@ -225,7 +247,14 @@ try {
     if (child.pid && child.exitCode === null && child.signalCode === null && !spawnError) {
       const exited = new Promise((resolve) => child.once("exit", resolve));
       child.kill("SIGTERM");
-      await Promise.race([exited, sleep(3000)]);
+      const stopped = await Promise.race([
+        exited.then(() => true),
+        sleep(3000).then(() => false),
+      ]);
+      if (!stopped && child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await Promise.race([exited, sleep(1000)]);
+      }
     }
   } catch {
     /* best-effort */

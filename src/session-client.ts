@@ -151,7 +151,7 @@ export async function promptWithTimeout(
       } catch {
         /* best-effort */
       }
-      await waitForSettle(promptPromise, 2000);
+      await waitForSettle(promptPromise, Math.min(ms, 2000));
     }
     throw error;
   } finally {

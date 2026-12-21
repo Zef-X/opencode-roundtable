@@ -236,11 +236,17 @@ export function createV2SessionClient(
       const deadline = Date.now() + (timeoutMs ?? 300_000);
       let abortListener: (() => void) | undefined;
       let interruptPromise: Promise<unknown> | undefined;
-      const abortNow = () => {
-        interruptPromise = ctx.session
-          .interrupt({ sessionID: sessionId, resume: false })
-          .catch(() => {});
+      const interruptSession = async (): Promise<void> => {
+        try {
+          await ctx.session.interrupt({ sessionID: sessionId, resume: false });
+        } catch {
+          /* best-effort */
+        }
       };
+      const abortNow = () => {
+        interruptPromise = interruptSession();
+      };
+      let promptAdmitted = false;
       try {
         if (signal?.aborted) {
           return {
@@ -273,8 +279,9 @@ export function createV2SessionClient(
           text: prompt,
           delivery: "queue",
         });
+        promptAdmitted = true;
         if (signal?.aborted) {
-          await interruptPromise;
+          await interruptSession();
           return { text: "", error: sessionError("aborted", "prompt aborted") };
         }
 
@@ -285,6 +292,7 @@ export function createV2SessionClient(
           const messages = await ctx.session.context({ sessionID: sessionId });
           tail = resolveTail(messages, inbox.id, anchorId);
           if (tail === null) {
+            await interruptSession();
             return {
               text: "",
               error: sessionError(
@@ -297,7 +305,7 @@ export function createV2SessionClient(
           const pending = options.background?.hasPending(sessionId) ?? false;
           if (signal?.aborted) {
             if (!complete || pending) {
-              await interruptPromise;
+              await interruptSession();
               return { text: "", error: sessionError("aborted", "prompt aborted") };
             }
             completed = true;
@@ -312,6 +320,7 @@ export function createV2SessionClient(
         }
 
         if (!completed) {
+          await interruptSession();
           if (tail === null || tail.length === 0) {
             return {
               text: "",
@@ -327,6 +336,7 @@ export function createV2SessionClient(
           };
         }
         if (tail === null) {
+          await interruptSession();
           return {
             text: "",
             error: sessionError(
@@ -337,6 +347,7 @@ export function createV2SessionClient(
         }
         return resultFromTail(tail);
       } catch (e) {
+        if (promptAdmitted) await interruptSession();
         return { text: "", error: unknownError(e) };
       } finally {
         if (signal && abortListener) {

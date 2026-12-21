@@ -316,7 +316,7 @@ describe("V2 session client adapter", () => {
   });
 
   test("returns correlation_failed when the pre-prompt anchor disappears", async () => {
-    const { ctx } = ctxWith({
+    const { ctx, calls } = ctxWith({
       initialMessages: [
         { id: "m-old-user", type: "user" },
         assistant("m-old-assistant", "old"),
@@ -337,6 +337,7 @@ describe("V2 session client adapter", () => {
     });
     expect(result.text).toBe("");
     expect(result.error?.name).toBe("correlation_failed");
+    expect(calls.filter((c) => c.method === "interrupt")).toHaveLength(1);
   });
 
   test("retries when wait resolves before the queued prompt is admitted", async () => {
@@ -401,7 +402,7 @@ describe("V2 session client adapter", () => {
   });
 
   test("returns a timeout error instead of partial text when the wait loop is exhausted", async () => {
-    const { ctx } = ctxWith({
+    const { ctx, calls } = ctxWith({
       initialMessages: [{ id: "m-old-user", type: "user" }],
       waitOverride: (input, controls) => {
         controls.setMessages(input.sessionID, [
@@ -419,6 +420,7 @@ describe("V2 session client adapter", () => {
     });
     expect(result.text).toBe("");
     expect(result.error?.name).toBe("timeout");
+    expect(calls.filter((c) => c.method === "interrupt")).toHaveLength(1);
   });
 
   test("maps assistant errors, idle errors, interrupted outcomes, and missing responses", async () => {
@@ -555,7 +557,7 @@ describe("V2 session client adapter", () => {
       signal: promptController.signal,
     });
     expect(promptResult.error?.name).toBe("aborted");
-    expect(promptCase.calls.filter((c) => c.method === "interrupt")).toHaveLength(1);
+    expect(promptCase.calls.filter((c) => c.method === "interrupt")).toHaveLength(2);
   });
 
   test("maps thrown errors", async () => {

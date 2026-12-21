@@ -8,6 +8,7 @@ export interface PromptCall {
   agent: string;
   prompt: string;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export type PromptHandler = (call: PromptCall) => Promise<SessionPromptResult> | SessionPromptResult;

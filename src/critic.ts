@@ -39,6 +39,7 @@ export async function scoreRound(
 ): Promise<CriticOutput> {
   const { query, round, maxRounds, consensusHistory, responses } = ctx;
   callCriticFailure = null;
+  if (abortSignal?.aborted) return heuristicScore(ctx);
 
   const transcript = responses
     .map(r => `### ${r.label} (${r.error ? `⚠️ FAILED: ${r.error}` : "responded"})\n${r.text}`)
@@ -61,11 +62,13 @@ export async function scoreRound(
   let failure: string | null = null;
   let output = await callCritic(client, config, prompt, poolSessionId, abortSignal);
   if (output) return output;
+  if (abortSignal?.aborted) return heuristicScore(ctx);
 
   // Attempt 2: retry with explicit format reminder (low-friction formatting hint)
   const retryPrompt = `${prompt}\n\n---\nREMINDER: Respond with VALID JSON ONLY. No markdown fences, no prose. Schema: { "consensusScore": number, "qualityScore": number, "continueDecision": "STOP" | "CONTINUE", "reasonIfStop": string | null, "runningBrief": string }`;
   output = await callCritic(client, config, retryPrompt, poolSessionId, abortSignal);
   if (output) return output;
+  if (abortSignal?.aborted) return heuristicScore(ctx);
 
   // Fall back to heuristic — log WHY so a broken critic model is diagnosable
   // instantly instead of the debate silently continuing on heuristic scores.

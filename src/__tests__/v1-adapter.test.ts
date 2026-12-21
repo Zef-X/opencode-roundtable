@@ -140,6 +140,48 @@ describe("V1 session client adapter", () => {
     });
   });
 
+  test("short-circuits and aborts the session on signal abort", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const { client: preClient, calls } = clientWith({});
+    const preResult = await createV1SessionClient(preClient, "/repo").promptAgent({
+      sessionId: "s-1",
+      agent: "a",
+      prompt: "p",
+      signal: preAborted.signal,
+    });
+    expect(preResult.error?.name).toBe("aborted");
+    expect(calls.filter((c) => c.method === "prompt")).toEqual([]);
+
+    let abortCalled = false;
+    const controller = new AbortController();
+    const { client } = clientWith({
+      abort: async () => {
+        abortCalled = true;
+        return { data: true };
+      },
+      prompt: (input: unknown) =>
+        new Promise((_, reject) => {
+          const signal = (input as { signal?: AbortSignal }).signal;
+          signal?.addEventListener("abort", () => {
+            const error = new Error("aborted");
+            error.name = "AbortError";
+            reject(error);
+          });
+        }),
+    });
+    const pending = createV1SessionClient(client, "/repo").promptAgent({
+      sessionId: "s-1",
+      agent: "a",
+      prompt: "p",
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(), 5);
+    const result = await pending;
+    expect(abortCalled).toBe(true);
+    expect(result.error?.name).toBe("AbortError");
+  });
+
   test("maps thrown prompt errors", async () => {
     const { client } = clientWith({
       prompt: async () => {

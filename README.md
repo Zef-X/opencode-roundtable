@@ -161,13 +161,17 @@ User-explicit values override mode-preset values, which override defaults.
 | `debaterModel` | string \| null | `null` | Override debaters' model (else inherits session default) |
 | `debaterRetries` | number | 2 / 1 / 3 | Retry count for failed debater invocations |
 | `criticRetries` | number | 1 / 0 / 2 | Retry count for failed critic invocations |
-| `enableDebaterTools` | boolean | `true` | Give debaters read-only research tools (read/glob/grep/webfetch/task) |
-| `enableCriticTools` | boolean | `true` | Give critic read-only research tools (same) |
+| `enableDebaterTools` | boolean | `true` | Give debaters research tools (read/glob/grep/webfetch/websearch/task or subagent) |
+| `enableCriticTools` | boolean | `true` | Give critic research tools (same) |
+| `enableChorusTools` | boolean | `true` | Give Chorus agents research tools (same) |
+| `enableBash` | boolean | `true` | Allow shell commands via bash/shell in addition to research tools |
+| `enableWrite` | boolean | `false` | Allow writing files via write/edit |
+| `enableEdit` | boolean | `false` | Allow editing files |
 | `debug` | boolean | false | Include per-round scores + full state JSON in output |
 
 ### Per-call overrides (tool args)
 
-When calling the `roundtable` tool, you can override two parameters at runtime:
+When calling the `roundtable` tool, you can override these parameters at runtime:
 
 ```javascript
 roundtable({
@@ -195,29 +199,38 @@ The `chorus` brainstorming tool adds four more agents: `chorus-visionary`, `chor
 
 ### Tool access (research-by-default)
 
-By default, all three debaters and the critic get **read-only research tools**:
+By default, all three debaters and the critic get research tools plus shell access:
 
-| Tool | Purpose | Permission prompt? |
-|------|---------|:------------------:|
-| `read` | read project files (verify claims against actual code) | ❌ |
-| `glob` | find files by pattern | ❌ |
-| `grep` | search code text | ❌ |
-| `webfetch` | fetch any URL (external docs, pricing pages, prior incidents) | ❌ |
-| `websearch` | run web search (no-op if not installed) | ❌ |
-| `task` | delegate to other installed subagents for deeper research | ❌ |
-| `write`, `edit`, `bash` | **disabled by default** — would trigger permission prompts | — |
+| Tool | Purpose | Default |
+|------|---------|:-------:|
+| `read` | read project files (verify claims against actual code) | allowed |
+| `glob` | find files by pattern | allowed |
+| `grep` | search code text | allowed |
+| `webfetch` | fetch any URL (external docs, pricing pages, prior incidents) | allowed |
+| `websearch` | run web search (no-op if not installed) | allowed |
+| `task` / `subagent` | delegate to other installed subagents for deeper research | allowed |
+| `bash` / `shell` | run shell commands for verification | allowed via `enableBash` |
+| `write` | write files | opt-in via `enableWrite` |
+| `edit` | edit files | opt-in via `enableEdit` |
+| `external_directory` | read outside the project directory | allowed |
 
 In OpenCode 2.x, the same policy is expressed as ordered `permissions` rules on
 the generated agents: `read`, `glob`, `grep`, `webfetch`, `websearch`, `subagent`,
-and `external_directory` are allowed; `edit`, `shell`, and other actions are denied.
-`.env` reads still ask. The same `enableDebaterTools`, `enableCriticTools`, and
-`enableChorusTools` options deny all actions for the relevant agents when set to
-`false`. User-configured per-agent permissions are appended after the plugin's rules
-and win.
+`external_directory`, and `shell` (when `enableBash` is true) are allowed; `edit` is
+allowed when `enableWrite` or `enableEdit` is true. `.env` reads still ask.
+The same `enableDebaterTools`, `enableCriticTools`, and `enableChorusTools` options
+deny all research actions for the relevant agents when set to `false`.
+User-configured per-agent permissions are preserved, with the V2 base policy stripped
+so it cannot re-enable denied actions, and are appended after the plugin's rules.
 
-**The permission-prompt tradeoff:** `bash`, `write`, `edit` are intentionally disabled. In OpenCode, these trigger a permission prompt on every invocation, which would break the fire-and-forget debate UX (you'd come back to a debate waiting for 5+ approval clicks). The research surface is read-only — it can still verify claims, fetch docs, run web searches, and delegate to subagents for deeper investigation, all without permission prompts.
+**The permission-prompt tradeoff:** shell access is enabled by default because agents
+need it to verify claims, run tests, and inspect repository state. `write` and `edit`
+remain opt-in via `enableWrite` / `enableEdit` so debates do not modify files unless
+you ask for it. In OpenCode 2.x, the explicit allow rules avoid permission prompts
+for the fire-and-forget debate UX; in OpenCode 1.x, shell access remains subject to
+your session permission policy.
 
-System prompts explicitly tell each agent to use these tools early ("a skeptical position backed by file paths and citations is unanswerable"). Disable per agent by setting `enableDebaterTools: false` or `enableCriticTools: false` in plugin options.
+System prompts explicitly tell each agent to use these tools early ("a skeptical position backed by file paths and citations is unanswerable"). Disable per agent by setting `enableDebaterTools: false`, `enableCriticTools: false`, or `enableChorusTools: false` in plugin options.
 
 ## How a debate runs
 
@@ -332,23 +345,24 @@ src/
 └── chorus/              # Chorus brainstorming engine, types, prompts
 ```
 
-One default export supports both plugin APIs. OpenCode 1.x calls `server(input, options)` and receives the hooks object with `{ tool, agent, config }`; the `config` hook merges the subagents and each agent's full system prompt is set as its `prompt`. OpenCode 2.x calls `setup(ctx)`, registers tools via `ctx.tool.transform` and subagents via `ctx.agent.transform`, and sets each agent's `system` prompt and `permissions`. The engine itself is shared: both entries adapt their session API to the same typed `SessionClient`, and runtime spawning only sends round-specific user messages.
+One default export supports both plugin APIs. OpenCode 1.x calls `server(input, options)` and receives the hooks object with `{ tool, agent, config }`; the `config` hook merges the subagents and each agent's full system prompt is set as its `prompt`. OpenCode 2.x calls `setup(ctx)`, registers tools via `ctx.tool.transform` and subagents via `ctx.agent.transform`, and sets each agent's `system` prompt and merged `permissions`. The V2 adapter creates each debate session at the invoking session's location, binds the agent at creation, correlates the prompt inbox item strictly, checks terminal execution outcomes, and extracts multi-step assistant text. The engine itself is shared: both entries adapt their session API to the same typed `SessionClient`, and runtime spawning only sends round-specific user messages.
 
-State is **in-memory only** — no disk persistence. Debates are scoped to the calling session. Each debate uses a **persistent session pool** (one session per debater + critic, reused across rounds so participants remember their own arguments); all sessions are deleted in a `finally` block when the debate ends, is cancelled, or throws.
+State is **in-memory only** — no disk persistence. Debates are scoped to the calling session's location. Each debate uses a **persistent session pool** (one session per debater + critic, reused across rounds so participants remember their own arguments); all sessions are deleted in a `finally` block when the debate ends, is cancelled, or throws.
 
 ## Abort handling
 
 If you cancel the session that invoked the roundtable tool, the runtime fires
 the tool's `AbortSignal`. The plugin listens for it and immediately:
 
-1. Calls `session.abort()` on every pool session (kills in-flight generations — no token burn)
+1. Calls `session.abort()` / `session.interrupt()` on every pool session (kills in-flight generations — no token burn)
 2. Stops the loop — no critic scoring, no next round, no synthesis
 3. Deletes all sessions in the `finally` block
 
-Debater/critic retries are abort-aware (never re-prompt after an abort). If the
-debate ends early this way, the tool returns a short `## Debate Aborted` note.
-Session cleanup retries 3× with backoff and logs failures, so broken leftover
-sessions don't linger.
+Debater/critic retries are abort-aware (never re-prompt after an abort). Timeouts
+interrupt the V2 session before any retry so a second prompt cannot queue behind a
+live one. If the debate ends early this way, the tool returns a short
+`## Debate Aborted` note. Session cleanup retries 3× with backoff and logs failures,
+so broken leftover sessions don't linger.
 
 ## Hidden round limit (anti-deadline-pacing)
 
@@ -375,6 +389,7 @@ bun install
 bun run build         # → dist/index.js (single file)
 bun run typecheck
 bun test               # config, engine, V1/V2 adapters, dual entry
+OPENCODE_V2_BIN=/path/to/opencode-v2 node scripts/v2-smoke.mjs
 
 # Versioning + publishing:
 npm version patch

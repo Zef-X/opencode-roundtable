@@ -78,4 +78,22 @@ describe("session client helpers", () => {
     const result = await pending;
     expect(result.error?.name).toBe("aborted");
   });
+
+  test("serializes prompts for the same session", async () => {
+    let active = 0;
+    let maxActive = 0;
+    const { client } = clientWithPrompt(async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      active--;
+      return { text: "ok", error: null };
+    });
+    const input = { sessionId: "s-1", agent: "a", prompt: "p" };
+    await Promise.all([
+      promptWithTimeout(client, input, 1_000, "first"),
+      promptWithTimeout(client, input, 1_000, "second"),
+    ]);
+    expect(maxActive).toBe(1);
+  });
 });

@@ -58,6 +58,7 @@ function makeV2Ctx(
       calls.push({ method: "switchAgent", input });
       currentAgent.set(input.sessionID, input.agent);
     },
+    hook: async () => ({ dispose: async () => {} }),
     prompt: async (input: any) => {
       calls.push({ method: "prompt", input });
       const inboxId = `m-${++messageCounter}`;

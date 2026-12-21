@@ -357,62 +357,34 @@ describe("V2 session client adapter", () => {
     expect(waits).toBeGreaterThan(1);
   });
 
-  test("waits for a running subagent tool before returning", async () => {
+  test("waits while background work is pending before returning", async () => {
     let waits = 0;
+    let pending = true;
     const { ctx, controls } = ctxWith({
       initialMessages: [{ id: "m-old-user", type: "user" }],
       waitOverride: (input) => {
         waits++;
         if (waits === 1) {
-          const list = [
+          controls.setMessages(input.sessionID, [
             { id: "m-old-user", type: "user" },
-            {
-              id: "m-step-1",
-              type: "assistant",
-              content: [
-                {
-                  type: "tool",
-                  id: "t-sub",
-                  name: "subagent",
-                  state: { status: "running", input: {}, metadata: {} },
-                },
-              ],
-              finish: "tool-calls",
-              tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
-            },
+            assistant("m-step-1", "waiting for background work", { finish: "stop" }),
             idle("m-idle-1"),
-          ];
-          controls.setMessages(input.sessionID, list);
+          ]);
           return;
         }
-        const list = [
+        pending = false;
+        controls.setMessages(input.sessionID, [
           { id: "m-old-user", type: "user" },
-          {
-            id: "m-step-1",
-            type: "assistant",
-            content: [
-              {
-                type: "tool",
-                id: "t-sub",
-                name: "subagent",
-                state: {
-                  status: "completed",
-                  input: {},
-                  content: [{ type: "text", text: "child report" }],
-                  metadata: {},
-                },
-              },
-            ],
-            finish: "tool-calls",
-            tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
-          },
+          assistant("m-step-1", "waiting for background work", { finish: "stop" }),
+          idle("m-idle-1"),
           assistant("m-step-2", "final answer", { finish: "stop" }),
           idle("m-idle-2"),
-        ];
-        controls.setMessages(input.sessionID, list);
+        ]);
       },
     });
-    const adapter = createV2SessionClient(ctx);
+    const adapter = createV2SessionClient(ctx, {
+      background: { hasPending: () => pending },
+    });
     const result = await adapter.promptAgent({
       sessionId: "s-1",
       agent: "roundtable-skeptic",
@@ -421,6 +393,26 @@ describe("V2 session client adapter", () => {
     expect(result.text).toBe("final answer");
     expect(result.error).toBeNull();
     expect(waits).toBeGreaterThan(1);
+  });
+
+  test("returns a timeout error instead of partial text when the wait loop is exhausted", async () => {
+    const { ctx } = ctxWith({
+      initialMessages: [{ id: "m-old-user", type: "user" }],
+      waitOverride: (input, controls) => {
+        controls.setMessages(input.sessionID, [
+          { id: "m-old-user", type: "user" },
+          assistant("m-step-1", "partial answer", { finish: "tool-calls" }),
+        ]);
+      },
+    });
+    const adapter = createV2SessionClient(ctx);
+    const result = await adapter.promptAgent({
+      sessionId: "s-1",
+      agent: "roundtable-skeptic",
+      prompt: "argue",
+    });
+    expect(result.text).toBe("");
+    expect(result.error?.name).toBe("timeout");
   });
 
   test("maps assistant errors, idle errors, interrupted outcomes, and missing responses", async () => {

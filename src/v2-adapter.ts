@@ -13,10 +13,15 @@ type PluginContext = Plugin.Context;
 type SessionMessage = Awaited<ReturnType<PluginContext["session"]["context"]>>[number];
 type AssistantMessage = Extract<SessionMessage, { type: "assistant" }>;
 type IdleMessage = Extract<SessionMessage, { type: "idle" }>;
-type AssistantToolPart = Extract<AssistantMessage["content"][number], { type: "tool" }>;
+
+export interface BackgroundTracker {
+  hasPending(sessionId: string): boolean;
+  clear?(sessionId: string): void;
+}
 
 export interface V2SessionClientOptions {
   directory?: string;
+  background?: BackgroundTracker;
 }
 
 function unknownError(error: unknown): SessionError {
@@ -90,7 +95,9 @@ function lastAssistant(messages: readonly SessionMessage[]): AssistantMessage | 
 function isTailComplete(messages: readonly SessionMessage[]): boolean {
   if (lastIdle(messages)) return true;
   const assistant = lastAssistant(messages);
-  return assistant?.finish !== undefined && assistant.finish !== "tool-calls";
+  if (!assistant) return false;
+  if (assistant.error) return true;
+  return assistant.finish !== undefined && assistant.finish !== "tool-calls";
 }
 
 function assistantText(message: AssistantMessage): string {
@@ -120,46 +127,6 @@ function sumTokens(assistants: readonly AssistantMessage[]): { input?: number; o
     output += assistant.tokens.output ?? 0;
   }
   return seen ? { input, output } : undefined;
-}
-
-function toolText(part: AssistantToolPart): string {
-  if (part.state.status !== "completed") return "";
-  return part.state.content
-    .flatMap((content) => (content.type === "text" ? [content.text] : []))
-    .join("");
-}
-
-function hasPendingSubagent(messages: readonly SessionMessage[]): boolean {
-  for (const message of messages) {
-    if (!isAssistant(message)) continue;
-    for (const part of message.content) {
-      if (part.type !== "tool" || part.name !== "subagent") continue;
-      if (part.state.status === "streaming" || part.state.status === "running") {
-        return true;
-      }
-      if (
-        part.state.status === "completed" &&
-        /state=["']running["']/.test(toolText(part))
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-function hasSubagentCall(messages: readonly SessionMessage[]): boolean {
-  for (const message of messages) {
-    if (!isAssistant(message)) continue;
-    for (const part of message.content) {
-      if (part.type === "tool" && part.name === "subagent") return true;
-    }
-  }
-  return false;
-}
-
-function lastMessageId(messages: readonly SessionMessage[]): string | null {
-  return messages.length > 0 ? messages[messages.length - 1].id : null;
 }
 
 function resultFromTail(tail: readonly SessionMessage[]): SessionPromptResult {
@@ -251,6 +218,7 @@ export function createV2SessionClient(
         await ctx.session.remove({ sessionID: sessionId });
       } finally {
         sessionAgents.delete(sessionId);
+        options.background?.clear?.(sessionId);
       }
     },
 
@@ -296,6 +264,7 @@ export function createV2SessionClient(
         });
 
         let tail: SessionMessage[] | null = null;
+        let completed = false;
         let emptyIdleRetries = 0;
         for (let iteration = 0; iteration < 1200; iteration++) {
           await ctx.session.wait({ sessionID: sessionId });
@@ -311,33 +280,16 @@ export function createV2SessionClient(
             };
           }
           const complete = isTailComplete(tail);
-          const pending = hasPendingSubagent(tail);
+          const pending = options.background?.hasPending(sessionId) ?? false;
           if (signal?.aborted) {
             if (!complete || pending) {
               return { text: "", error: sessionError("aborted", "prompt aborted") };
             }
+            completed = true;
             break;
           }
           if (complete && !pending) {
-            if (!hasSubagentCall(tail)) break;
-            let sawFollowUp = false;
-            for (let grace = 0; grace < 3; grace++) {
-              await delay(150);
-              const nextMessages = await ctx.session.context({ sessionID: sessionId });
-              const nextTail = resolveTail(nextMessages, inbox.id, anchorId);
-              if (
-                nextTail !== null &&
-                lastMessageId(nextTail) !== lastMessageId(tail)
-              ) {
-                tail = nextTail;
-                sawFollowUp = true;
-                break;
-              }
-            }
-            if (sawFollowUp) {
-              emptyIdleRetries = 0;
-              continue;
-            }
+            completed = true;
             break;
           }
           if (pending) {
@@ -350,6 +302,21 @@ export function createV2SessionClient(
           await delay(50);
         }
 
+        if (!completed) {
+          if (tail === null || tail.length === 0) {
+            return {
+              text: "",
+              error: sessionError("no_response", "session returned no assistant message"),
+            };
+          }
+          return {
+            text: "",
+            error: sessionError(
+              "timeout",
+              "prompt did not complete before wait loop exhausted",
+            ),
+          };
+        }
         if (tail === null) {
           return {
             text: "",

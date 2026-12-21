@@ -60,6 +60,25 @@ export async function setup(ctx: PluginContext): Promise<void> {
     enableEdit: chorusConfig.enableEdit,
   });
 
+  const backgroundCounts = new Map<string, number>();
+  try {
+    await ctx.session.hook("experimental.idle", (event) => {
+      if (event.background.length > 0) {
+        backgroundCounts.set(event.sessionID, event.background.length);
+      } else {
+        backgroundCounts.delete(event.sessionID);
+      }
+    });
+  } catch {
+    /* hook unavailable */
+  }
+  const backgroundTracker = {
+    hasPending: (sessionID: string) => (backgroundCounts.get(sessionID) ?? 0) > 0,
+    clear: (sessionID: string) => {
+      backgroundCounts.delete(sessionID);
+    },
+  };
+
   const clientFor = async (sessionID: string): Promise<SessionClient> => {
     let directory: string = ctx.location.directory;
     try {
@@ -68,7 +87,7 @@ export async function setup(ctx: PluginContext): Promise<void> {
     } catch {
       /* fall back to plugin location */
     }
-    return createV2SessionClient(ctx, { directory });
+    return createV2SessionClient(ctx, { directory, background: backgroundTracker });
   };
 
   await ctx.tool.transform((editor) => {

@@ -27,10 +27,12 @@ describe("session client helpers", () => {
     expect(isAbortError("provider failed", "ProviderError")).toBe(false);
   });
 
-  test("interrupts the session and waits for settlement on timeout", async () => {
-    const { client, aborted } = clientWithPrompt(({ signal }) => {
+  test("aborts the prompt signal and waits for settlement on timeout", async () => {
+    let abortedSignal = false;
+    const { client } = clientWithPrompt(({ signal }) => {
       return new Promise((resolve) => {
         signal?.addEventListener("abort", () => {
+          abortedSignal = true;
           resolve({
             text: "",
             error: { name: "aborted", message: "aborted by timeout" },
@@ -47,7 +49,7 @@ describe("session client helpers", () => {
         "test prompt",
       ),
     ).rejects.toThrow("test prompt timed out after 10ms");
-    expect(aborted).toEqual(["s-1"]);
+    expect(abortedSignal).toBe(true);
   });
 
   test("forwards an external abort signal to the adapter", async () => {

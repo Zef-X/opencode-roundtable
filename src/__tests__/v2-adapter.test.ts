@@ -23,6 +23,7 @@ interface MockBehavior {
   waitOverride?: (input: AnyRecord, controls: MockControls) => Promise<void> | void;
   contextOverride?: (callIndex: number, sessionID: string) => MockMessage[] | null;
   interruptOverride?: (input: AnyRecord) => unknown;
+  switchAgentOverride?: (input: AnyRecord) => unknown;
 }
 
 function assistant(
@@ -105,6 +106,9 @@ function ctxWith(behavior: MockBehavior = {}): {
     },
     switchAgent: async (input: AnyRecord) => {
       record("switchAgent", input);
+      if (behavior.switchAgentOverride) {
+        return await behavior.switchAgentOverride(input);
+      }
     },
     prompt: async (input: AnyRecord) => {
       record("prompt", input);
@@ -305,6 +309,7 @@ describe("V2 session client adapter", () => {
       sessionId: "s-1",
       agent: "roundtable-skeptic",
       prompt: "argue",
+      timeoutMs: 100,
     });
     expect(result.text).toBe("");
     expect(result.error?.name).toBe("no_response");
@@ -410,6 +415,7 @@ describe("V2 session client adapter", () => {
       sessionId: "s-1",
       agent: "roundtable-skeptic",
       prompt: "argue",
+      timeoutMs: 100,
     });
     expect(result.text).toBe("");
     expect(result.error?.name).toBe("timeout");
@@ -517,6 +523,39 @@ describe("V2 session client adapter", () => {
     });
     expect(result.error?.name).toBe("aborted");
     expect(calls.filter((c) => c.method === "prompt")).toEqual([]);
+  });
+
+  test("stops when aborted during switchAgent or prompt admission", async () => {
+    const switchController = new AbortController();
+    const switchCase = ctxWith({
+      switchAgentOverride: () => {
+        switchController.abort();
+      },
+    });
+    const switchResult = await createV2SessionClient(switchCase.ctx).promptAgent({
+      sessionId: "s-1",
+      agent: "a",
+      prompt: "p",
+      signal: switchController.signal,
+    });
+    expect(switchResult.error?.name).toBe("aborted");
+    expect(switchCase.calls.filter((c) => c.method === "prompt")).toEqual([]);
+
+    const promptController = new AbortController();
+    const promptCase = ctxWith({
+      promptOverride: () => {
+        promptController.abort();
+        return { id: "m-user-1" };
+      },
+    });
+    const promptResult = await createV2SessionClient(promptCase.ctx).promptAgent({
+      sessionId: "s-1",
+      agent: "a",
+      prompt: "p",
+      signal: promptController.signal,
+    });
+    expect(promptResult.error?.name).toBe("aborted");
+    expect(promptCase.calls.filter((c) => c.method === "interrupt")).toHaveLength(1);
   });
 
   test("maps thrown errors", async () => {

@@ -63,8 +63,11 @@ export async function setup(ctx: PluginContext): Promise<void> {
   const backgroundCounts = new Map<string, number>();
   try {
     await ctx.session.hook("experimental.idle", (event) => {
-      if (event.background.length > 0) {
-        backgroundCounts.set(event.sessionID, event.background.length);
+      const owned = event.background.filter(
+        (item) => item.sessionID === event.sessionID,
+      );
+      if (owned.length > 0) {
+        backgroundCounts.set(event.sessionID, owned.length);
       } else {
         backgroundCounts.delete(event.sessionID);
       }

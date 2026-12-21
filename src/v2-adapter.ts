@@ -231,8 +231,16 @@ export function createV2SessionClient(
       agent,
       prompt,
       signal,
+      timeoutMs,
     }: SessionPromptInput): Promise<SessionPromptResult> {
+      const deadline = Date.now() + (timeoutMs ?? 300_000);
       let abortListener: (() => void) | undefined;
+      let interruptPromise: Promise<unknown> | undefined;
+      const abortNow = () => {
+        interruptPromise = ctx.session
+          .interrupt({ sessionID: sessionId, resume: false })
+          .catch(() => {});
+      };
       try {
         if (signal?.aborted) {
           return {
@@ -240,33 +248,39 @@ export function createV2SessionClient(
             error: sessionError("aborted", "prompt aborted before start"),
           };
         }
+        if (signal) {
+          abortListener = abortNow;
+          signal.addEventListener("abort", abortListener, { once: true });
+        }
 
         if (sessionAgents.get(sessionId) !== agent) {
           await ctx.session.switchAgent({ sessionID: sessionId, agent });
           sessionAgents.set(sessionId, agent);
         }
-
-        if (signal) {
-          abortListener = () => {
-            void ctx.session
-              .interrupt({ sessionID: sessionId, resume: false })
-              .catch(() => {});
-          };
-          signal.addEventListener("abort", abortListener, { once: true });
+        if (signal?.aborted) {
+          await interruptPromise;
+          return { text: "", error: sessionError("aborted", "prompt aborted") };
         }
 
         const before = await ctx.session.context({ sessionID: sessionId });
+        if (signal?.aborted) {
+          await interruptPromise;
+          return { text: "", error: sessionError("aborted", "prompt aborted") };
+        }
         const anchorId = before.length > 0 ? before[before.length - 1].id : null;
         const inbox = await ctx.session.prompt({
           sessionID: sessionId,
           text: prompt,
           delivery: "queue",
         });
+        if (signal?.aborted) {
+          await interruptPromise;
+          return { text: "", error: sessionError("aborted", "prompt aborted") };
+        }
 
         let tail: SessionMessage[] | null = null;
         let completed = false;
-        let emptyIdleRetries = 0;
-        for (let iteration = 0; iteration < 1200; iteration++) {
+        for (;;) {
           await ctx.session.wait({ sessionID: sessionId });
           const messages = await ctx.session.context({ sessionID: sessionId });
           tail = resolveTail(messages, inbox.id, anchorId);
@@ -283,6 +297,7 @@ export function createV2SessionClient(
           const pending = options.background?.hasPending(sessionId) ?? false;
           if (signal?.aborted) {
             if (!complete || pending) {
+              await interruptPromise;
               return { text: "", error: sessionError("aborted", "prompt aborted") };
             }
             completed = true;
@@ -292,14 +307,8 @@ export function createV2SessionClient(
             completed = true;
             break;
           }
-          if (pending) {
-            emptyIdleRetries = 0;
-            await delay(100);
-            continue;
-          }
-          emptyIdleRetries++;
-          if (emptyIdleRetries > 20) break;
-          await delay(50);
+          if (Date.now() >= deadline) break;
+          await delay(pending ? 100 : 50);
         }
 
         if (!completed) {
@@ -333,6 +342,7 @@ export function createV2SessionClient(
         if (signal && abortListener) {
           signal.removeEventListener("abort", abortListener);
         }
+        options.background?.clear?.(sessionId);
       }
     },
   };

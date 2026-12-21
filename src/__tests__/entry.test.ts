@@ -327,13 +327,18 @@ describe("dual plugin entry", () => {
   });
 
   test("V2 setup wires write/edit opt-in flags", async () => {
-    const { ctx, agents } = makeV2Ctx({ enableWrite: true, enableEdit: false });
-    await plugin.setup(ctx as any);
-    expect(agents.get("roundtable-skeptic").permissions).toContainEqual({
-      action: "edit",
-      resource: "*",
-      effect: "allow",
-    });
+    for (const options of [
+      { enableWrite: true, enableEdit: false },
+      { enableWrite: false, enableEdit: true },
+    ]) {
+      const { ctx, agents } = makeV2Ctx(options);
+      await plugin.setup(ctx as any);
+      expect(agents.get("roundtable-skeptic").permissions).toContainEqual({
+        action: "edit",
+        resource: "*",
+        effect: "allow",
+      });
+    }
   });
 
   test("V1 server returns hooks, merges config, and runs a roundtable", async () => {

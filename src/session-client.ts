@@ -21,6 +21,7 @@ export interface SessionPromptInput {
   agent: string;
   prompt: string;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export interface SessionClient {
@@ -126,8 +127,18 @@ export async function promptWithTimeout(
       reject(timeoutError);
     }, ms);
   });
-  const promptPromise = client.promptAgent({ ...input, signal: controller.signal });
+  const promptPromise = client.promptAgent({
+    ...input,
+    signal: controller.signal,
+    timeoutMs: ms,
+  });
   inFlight.set(input.sessionId, promptPromise);
+  const clearInFlight = () => {
+    if (inFlight.get(input.sessionId) === promptPromise) {
+      inFlight.delete(input.sessionId);
+    }
+  };
+  void promptPromise.then(clearInFlight, clearInFlight);
 
   try {
     const result = await Promise.race([promptPromise, timeoutPromise]);
@@ -146,9 +157,6 @@ export async function promptWithTimeout(
   } finally {
     if (timer) clearTimeout(timer);
     if (externalSignal) externalSignal.removeEventListener("abort", abortFromExternal);
-    if (inFlight.get(input.sessionId) === promptPromise) {
-      inFlight.delete(input.sessionId);
-    }
   }
 }
 

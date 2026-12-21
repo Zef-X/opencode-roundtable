@@ -16,15 +16,18 @@ export interface SessionPromptResult {
   error: SessionError | null;
 }
 
+export interface SessionPromptInput {
+  sessionId: string;
+  agent: string;
+  prompt: string;
+  signal?: AbortSignal;
+}
+
 export interface SessionClient {
-  createSession(): Promise<string>;
+  createSession(agent?: string): Promise<string>;
   deleteSession(sessionId: string): Promise<void>;
   abortSession(sessionId: string): Promise<void>;
-  promptAgent(input: {
-    sessionId: string;
-    agent: string;
-    prompt: string;
-  }): Promise<SessionPromptResult>;
+  promptAgent(input: SessionPromptInput): Promise<SessionPromptResult>;
 }
 
 export function sessionError(name: string, message: string): SessionError {
@@ -35,12 +38,64 @@ export function formatSessionError(error: SessionError): string {
   return error.message ? `${error.name}: ${error.message}` : error.name;
 }
 
-export function isAbortError(message: string): boolean {
-  return /abort|cancel|interrupt/i.test(message);
+export function isAbortError(message: string, name?: string): boolean {
+  return (
+    /abort|cancel|interrupt/i.test(message) ||
+    (name !== undefined && /abort|cancel|interrupt/i.test(name))
+  );
 }
 
 export function isContextOverflowError(error: SessionError): boolean {
   return error.name === "context_overflow" || /context[_ ]overflow/i.test(error.message);
+}
+
+export async function promptWithTimeout(
+  client: SessionClient,
+  input: SessionPromptInput,
+  ms: number,
+  what: string,
+): Promise<SessionPromptResult> {
+  const controller = new AbortController();
+  const externalSignal = input.signal;
+  const abortFromExternal = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort(externalSignal.reason);
+    else externalSignal.addEventListener("abort", abortFromExternal, { once: true });
+  }
+
+  const timeoutError = new Error(`${what} timed out after ${ms}ms`);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(timeoutError);
+      reject(timeoutError);
+    }, ms);
+  });
+  const promptPromise = client.promptAgent({ ...input, signal: controller.signal });
+
+  try {
+    const result = await Promise.race([promptPromise, timeoutPromise]);
+    if (timedOut) throw timeoutError;
+    return result;
+  } catch (error) {
+    if (timedOut || controller.signal.aborted) {
+      try {
+        await client.abortSession(input.sessionId);
+      } catch {
+        /* best-effort */
+      }
+      await Promise.race([
+        promptPromise.then(() => undefined, () => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+      ]);
+    }
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", abortFromExternal);
+  }
 }
 
 /**

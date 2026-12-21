@@ -12,6 +12,7 @@ import { loadChorusConfig, CHORUS_ROLES } from "./chorus/types.js";
 import { handleChorus } from "./chorus/chorus.js";
 import { createV1SessionClient } from "./v1-adapter.js";
 import { buildAgentDefinitions } from "./agents.js";
+import { researchTools } from "./permissions.js";
 import {
   ROUNDTABLE_QUERY_DESCRIPTION,
   ROUNDTABLE_HIDE_LIMIT_DESCRIPTION,
@@ -26,43 +27,29 @@ import {
 } from "./tool-definitions.js";
 import { z } from "zod";
 
-/// Tool permissions for debate-research agents.
-///
-/// PERMISSION TRADE-OFF: OpenCode's `bash`, `write`, and `edit` tools
-/// trigger permission prompts on every invocation — this would break
-/// the "fire-and-forget debate" UX. They're disabled by default.
-///
-/// The research surface is `read` + `glob` + `grep` + `webfetch` +
-/// `websearch` + `task` (subagent delegation). These do NOT trigger
-/// permission prompts.
-///
-/// If you want bash/write/edit for specific debates, set
-/// `enableDebaterTools` and the corresponding agents will inherit
-/// your session's permission policy. Per-call reasoning for research
-/// (webfetch, websearch) is always enabled regardless.
-const RESEARCH_TOOLS = {
-  read: true,        // read files — no permission prompt
-  glob: true,        // find files by pattern — no permission prompt
-  grep: true,        // search code text — no permission prompt
-  webfetch: true,    // fetch any URL — no permission prompt (HTTP GET)
-  websearch: true,   // run web search (no-op if not installed)
-  task: true,        // delegate to subagents — no permission prompt
-  // Explicitly disabled — these trigger permission prompts
-  write: false,
-  edit: false,
-  bash: false,
-  todowrite: false,
-  todoread: false,
-};
-
 export async function server(input: PluginInput, options?: PluginOptions) {
   const config = loadConfig(options);
   const client = createV1SessionClient(input.client, input.directory);
 
-  const debaterTools = config.enableDebaterTools ? RESEARCH_TOOLS : { task: false };
-  const criticTools  = config.enableCriticTools  ? RESEARCH_TOOLS : { task: false };
+  const debaterTools = researchTools({
+    enabled: config.enableDebaterTools,
+    enableBash: config.enableBash,
+    enableWrite: config.enableWrite,
+    enableEdit: config.enableEdit,
+  });
+  const criticTools = researchTools({
+    enabled: config.enableCriticTools,
+    enableBash: config.enableBash,
+    enableWrite: config.enableWrite,
+    enableEdit: config.enableEdit,
+  });
   const chorusConfig = loadChorusConfig(options ?? {});
-  const chorusTools = chorusConfig.enableChorusTools ? RESEARCH_TOOLS : { task: false };
+  const chorusTools = researchTools({
+    enabled: chorusConfig.enableChorusTools,
+    enableBash: chorusConfig.enableBash,
+    enableWrite: chorusConfig.enableWrite,
+    enableEdit: chorusConfig.enableEdit,
+  });
 
   // NOTE: the round-limit rule ({{maxRoundsRule}}) is deliberately NOT
   // embedded here — the agent prompt is static per plugin load, but the
@@ -73,25 +60,22 @@ export async function server(input: PluginInput, options?: PluginOptions) {
     description: roundtableDescription(),
     args: {
       query: z.string().describe(ROUNDTABLE_QUERY_DESCRIPTION),
-      maxRounds: z.number().nullable().optional().describe(roundtableMaxRoundsDescription(config)),
-      hideLimit: z.boolean().optional().describe(ROUNDTABLE_HIDE_LIMIT_DESCRIPTION),
-      debug: z.boolean().optional().describe(ROUNDTABLE_DEBUG_DESCRIPTION),
+      maxRounds: z.number().int().min(1).nullable().optional().describe(roundtableMaxRoundsDescription(config)),
+      hideLimit: z.boolean().nullable().optional().describe(ROUNDTABLE_HIDE_LIMIT_DESCRIPTION),
+      debug: z.boolean().nullable().optional().describe(ROUNDTABLE_DEBUG_DESCRIPTION),
     },
     async execute(args, context) {
       const toolArgs = args as {
         query: string;
         maxRounds?: number | null;
-        hideLimit?: boolean;
-        debug?: boolean;
+        hideLimit?: boolean | null;
+        debug?: boolean | null;
       };
-      // The parent session id (the session that invoked the tool) links the
-      // debate sessions to their parent — native abort propagation cancels
-      // them when the user aborts the parent session.
       return handleRoundtable(client, config, {
         query: toolArgs.query,
         maxRounds: toolArgs.maxRounds,
-        hideLimit: toolArgs.hideLimit,
-        debug: toolArgs.debug,
+        hideLimit: toolArgs.hideLimit ?? undefined,
+        debug: toolArgs.debug ?? undefined,
       }, context.abort);
     },
   };
@@ -100,22 +84,22 @@ export async function server(input: PluginInput, options?: PluginOptions) {
     description: chorusDescription(),
     args: {
       query: z.string().describe(CHORUS_QUERY_DESCRIPTION),
-      maxRounds: z.number().nullable().optional().describe(chorusMaxRoundsDescription(chorusConfig)),
-      hideLimit: z.boolean().optional().describe(CHORUS_HIDE_LIMIT_DESCRIPTION),
-      debug: z.boolean().optional().describe(CHORUS_DEBUG_DESCRIPTION),
+      maxRounds: z.number().int().min(1).nullable().optional().describe(chorusMaxRoundsDescription(chorusConfig)),
+      hideLimit: z.boolean().nullable().optional().describe(CHORUS_HIDE_LIMIT_DESCRIPTION),
+      debug: z.boolean().nullable().optional().describe(CHORUS_DEBUG_DESCRIPTION),
     },
     async execute(args, context) {
       const toolArgs = args as {
         query: string;
         maxRounds?: number | null;
-        hideLimit?: boolean;
-        debug?: boolean;
+        hideLimit?: boolean | null;
+        debug?: boolean | null;
       };
       return handleChorus(client, chorusConfig, {
         query: toolArgs.query,
         maxRounds: toolArgs.maxRounds,
-        hideLimit: toolArgs.hideLimit,
-        debug: toolArgs.debug,
+        hideLimit: toolArgs.hideLimit ?? undefined,
+        debug: toolArgs.debug ?? undefined,
       }, context.abort);
     },
   };

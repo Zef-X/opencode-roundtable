@@ -5,12 +5,13 @@
 // message at inference time. We only send the round-specific user message.
 
 import type { RoundtableConfig, DebaterResponse, DebaterDef } from "./types.js";
-import { DEBATERS, estimateTokens, withTimeout } from "./types.js";
+import { DEBATERS, estimateTokens } from "./types.js";
 import {
   deleteSessionSafely,
   formatSessionError,
   isAbortError,
   isContextOverflowError,
+  promptWithTimeout,
   type SessionClient,
 } from "./session-client.js";
 import {
@@ -88,7 +89,7 @@ export async function spawnDebater(
       let createdHere = false;
       if (!sessionId) {
         try {
-          sessionId = await client.createSession();
+          sessionId = await client.createSession(def.name);
           createdHere = true;
         } catch (e) {
           lastError = `create: ${e instanceof Error ? e.message : String(e)}`;
@@ -97,12 +98,14 @@ export async function spawnDebater(
       }
 
       try {
-        const promptResult = await withTimeout(
-          client.promptAgent({
+        const promptResult = await promptWithTimeout(
+          client,
+          {
             sessionId,
             agent: def.name,  // OpenCode uses def.name's agent prompt as system message
             prompt: effectivePrompt,
-          }),
+            signal: abortSignal,
+          },
           config.perAgentTimeout,
           "debater prompt",
         );
@@ -110,7 +113,7 @@ export async function spawnDebater(
         if (promptResult.error) {
           lastError = formatSessionError(promptResult.error);
           if (isContextOverflowError(promptResult.error)) break;
-          if (isAbortError(lastError)) break;  // never retry after an abort
+          if (isAbortError(lastError, promptResult.error.name)) break;  // never retry after an abort
           continue;
         }
 

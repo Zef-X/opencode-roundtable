@@ -18,6 +18,7 @@ import {
   formatSessionError,
   isAbortError,
   isContextOverflowError,
+  promptWithTimeout,
 } from "../session-client.js";
 import {
   CHORUS_ROLES,
@@ -43,7 +44,7 @@ import {
   criticMaxRoundsRule,
   modelFooter,
 } from "./prompts.js";
-import { withTimeout, estimateTokens } from "../types.js";
+import { estimateTokens } from "../types.js";
 
 const SESSION_CONTEXT_LIMIT = 60_000;
 const PROMPT_BUDGET_PER_ROUND = 4000;
@@ -94,7 +95,7 @@ async function spawnBrainstormer(
       let createdHere = false;
       if (!sessionId) {
         try {
-          sessionId = await client.createSession();
+          sessionId = await client.createSession(role.name);
           createdHere = true;
         } catch (e) {
           lastError = `create: ${e instanceof Error ? e.message : String(e)}`;
@@ -103,12 +104,14 @@ async function spawnBrainstormer(
       }
 
       try {
-        const promptResult = await withTimeout(
-          client.promptAgent({
+        const promptResult = await promptWithTimeout(
+          client,
+          {
             sessionId,
             agent: role.name,
             prompt: effectivePrompt,
-          }),
+            signal: abortSignal,
+          },
           config.perAgentTimeout,
           "brainstormer prompt",
         );
@@ -116,7 +119,7 @@ async function spawnBrainstormer(
         if (promptResult.error) {
           lastError = formatSessionError(promptResult.error);
           if (isContextOverflowError(promptResult.error)) break;
-          if (isAbortError(lastError)) break;
+          if (isAbortError(lastError, promptResult.error.name)) break;
           continue;
         }
 
@@ -161,13 +164,14 @@ async function callCurator(
   config: ChorusConfig,
   prompt: string,
   poolSessionId?: string,
+  abortSignal?: AbortSignal,
 ): Promise<CurationOutput | null> {
   try {
     let sessionId: string | undefined = poolSessionId;
     let createdHere = false;
     if (!sessionId) {
       try {
-        sessionId = await client.createSession();
+        sessionId = await client.createSession(CHORUS_CURATOR.name);
         createdHere = true;
       } catch (e) {
         curationFailure = `create: ${(e instanceof Error ? e.message : String(e)).slice(0, 200)}`;
@@ -176,12 +180,14 @@ async function callCurator(
     }
 
     try {
-      const promptResult = await withTimeout(
-        client.promptAgent({
+      const promptResult = await promptWithTimeout(
+        client,
+        {
           sessionId,
           agent: CHORUS_CURATOR.name,
           prompt,
-        }),
+          signal: abortSignal,
+        },
         config.perAgentTimeout,
         "curator curation",
       );
@@ -279,13 +285,13 @@ export async function runChorus(
     // Create the session pool (one per brainstormer + curator)
     for (const role of CHORUS_ROLES) {
       try {
-        const id = await client.createSession();
+        const id = await client.createSession(role.name);
         sessionPool[role.name] = id;
         ownedSessions.push(id);
       } catch { /* best-effort */ }
     }
     try {
-      const id = await client.createSession();
+      const id = await client.createSession(CHORUS_CURATOR.name);
       sessionPool[CHORUS_CURATOR.name] = id;
       ownedSessions.push(id);
     } catch { /* best-effort */ }
@@ -378,10 +384,22 @@ export async function runChorus(
         .replaceAll("{{roundTranscript}}", transcript)
         .replaceAll("{{maxRoundsRule}}", criticMaxRoundsRule(config.hideRoundLimit || config.maxRounds === null));
 
-      let curation = await callCurator(client, config, curationPrompt, sessionPool[CHORUS_CURATOR.name]);
+      let curation = await callCurator(
+        client,
+        config,
+        curationPrompt,
+        sessionPool[CHORUS_CURATOR.name],
+        abortSignal,
+      );
       if (!curation && !abortFlag.value) {
         const retryPrompt = `${curationPrompt}\n\n---\nREMINDER: Respond with VALID JSON ONLY matching the schema from your system prompt.`;
-        curation = await callCurator(client, config, retryPrompt, sessionPool[CHORUS_CURATOR.name]);
+        curation = await callCurator(
+          client,
+          config,
+          retryPrompt,
+          sessionPool[CHORUS_CURATOR.name],
+          abortSignal,
+        );
       }
       if (!curation) {
         if (abortFlag.value) {
@@ -474,12 +492,14 @@ export async function runChorus(
       let harvestText: string | null = null;
       if (curatorSession) {
         try {
-          const res = await withTimeout(
-            client.promptAgent({
+          const res = await promptWithTimeout(
+            client,
+            {
               sessionId: curatorSession,
               agent: CHORUS_CURATOR.name,
               prompt: harvestPrompt,
-            }),
+              signal: abortSignal,
+            },
             config.perAgentTimeout,
             "curator harvest",
           );
@@ -534,8 +554,8 @@ export async function handleChorus(
 ): Promise<string> {
   const effectiveConfig: ChorusConfig = { ...config };
   if (args.maxRounds !== undefined) effectiveConfig.maxRounds = args.maxRounds;
-  if (args.hideLimit !== undefined) effectiveConfig.hideRoundLimit = args.hideLimit;
-  if (args.debug !== undefined) effectiveConfig.debug = args.debug;
+  if (typeof args.hideLimit === "boolean") effectiveConfig.hideRoundLimit = args.hideLimit;
+  if (typeof args.debug === "boolean") effectiveConfig.debug = args.debug;
 
   const startNote = `[chorus] Brainstorming: "${args.query.slice(0, 100)}${args.query.length > 100 ? "…" : ""}"\n`;
 

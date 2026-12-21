@@ -4,10 +4,10 @@
 // We only send the per-round / per-final task as a user message.
 
 import type { RoundtableConfig, DebaterResponse, CriticOutput } from "./types.js";
-import { withTimeout } from "./types.js";
 import {
   deleteSessionSafely,
   formatSessionError,
+  promptWithTimeout,
   type SessionClient,
 } from "./session-client.js";
 import {
@@ -35,6 +35,7 @@ export async function scoreRound(
   config: RoundtableConfig,
   ctx: ScoreContext,
   poolSessionId?: string,
+  abortSignal?: AbortSignal,
 ): Promise<CriticOutput> {
   const { query, round, maxRounds, consensusHistory, responses } = ctx;
   callCriticFailure = null;
@@ -58,12 +59,12 @@ export async function scoreRound(
 
   // Attempt 1: call critic normally
   let failure: string | null = null;
-  let output = await callCritic(client, config, prompt, poolSessionId);
+  let output = await callCritic(client, config, prompt, poolSessionId, abortSignal);
   if (output) return output;
 
   // Attempt 2: retry with explicit format reminder (low-friction formatting hint)
   const retryPrompt = `${prompt}\n\n---\nREMINDER: Respond with VALID JSON ONLY. No markdown fences, no prose. Schema: { "consensusScore": number, "qualityScore": number, "continueDecision": "STOP" | "CONTINUE", "reasonIfStop": string | null, "runningBrief": string }`;
-  output = await callCritic(client, config, retryPrompt, poolSessionId);
+  output = await callCritic(client, config, retryPrompt, poolSessionId, abortSignal);
   if (output) return output;
 
   // Fall back to heuristic — log WHY so a broken critic model is diagnosable
@@ -82,6 +83,7 @@ async function callCritic(
   config: RoundtableConfig,
   prompt: string,
   poolSessionId?: string,
+  abortSignal?: AbortSignal,
 ): Promise<CriticOutput | null> {
   try {
     // Persistent critic session: reuse the pool session when available.
@@ -91,7 +93,7 @@ async function callCritic(
     let createdHere = false;
     if (!sessionId) {
       try {
-        sessionId = await client.createSession();
+        sessionId = await client.createSession("roundtable-critic");
         createdHere = true;
       } catch (e) {
         callCriticFailure = `create: ${e instanceof Error ? e.message : String(e)}`;
@@ -100,12 +102,14 @@ async function callCritic(
     }
 
     try {
-      const promptResult = await withTimeout(
-        client.promptAgent({
+      const promptResult = await promptWithTimeout(
+        client,
+        {
           sessionId,
           agent: "roundtable-critic",  // OpenCode uses the agent's prompt as system message
           prompt,
-        }),
+          signal: abortSignal,
+        },
         config.perAgentTimeout,
         "critic scoring",
       );
@@ -213,6 +217,7 @@ export async function synthesize(
   config: RoundtableConfig,
   ctx: SynthesisContext,
   poolSessionId?: string,
+  abortSignal?: AbortSignal,
 ): Promise<string> {
   const prompt = CRITIC_SYNTHESIS_PROMPT
     .replaceAll("{{stopReason}}", ctx.stopReason)
@@ -227,7 +232,7 @@ export async function synthesize(
     let createdHere = false;
     if (!sessionId) {
       try {
-        sessionId = await client.createSession();
+        sessionId = await client.createSession("roundtable-critic");
         createdHere = true;
       } catch (e) {
         return `## Council Decision\n\nCritic synthesis failed: session creation error: ${e instanceof Error ? e.message : String(e)}.\n\n${ctx.fullTranscript}`;
@@ -235,12 +240,14 @@ export async function synthesize(
     }
 
     try {
-      const promptResult = await withTimeout(
-        client.promptAgent({
+      const promptResult = await promptWithTimeout(
+        client,
+        {
           sessionId,
           agent: "roundtable-critic",
           prompt,
-        }),
+          signal: abortSignal,
+        },
         config.perAgentTimeout,
         "critic synthesis",
       );

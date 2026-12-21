@@ -10,7 +10,9 @@ import { loadChorusConfig } from "./chorus/types.js";
 import { handleChorus } from "./chorus/chorus.js";
 import { createV2SessionClient } from "./v2-adapter.js";
 import { buildAgentDefinitions } from "./agents.js";
-import { researchPermissions } from "./permissions.js";
+import { mergePermissions, researchPermissions } from "./permissions.js";
+import { toV2SystemPrompt } from "./prompts.js";
+import type { SessionClient } from "./session-client.js";
 import {
   roundtableDescription,
   chorusDescription,
@@ -23,18 +25,51 @@ type PluginContext = Plugin.Context;
 interface ToolArgs {
   query: string;
   maxRounds?: number | null;
-  hideLimit?: boolean;
-  debug?: boolean;
+  hideLimit?: boolean | null;
+  debug?: boolean | null;
+}
+
+function validMaxRounds(maxRounds: number | null | undefined): boolean {
+  return (
+    maxRounds === undefined ||
+    maxRounds === null ||
+    (Number.isInteger(maxRounds) && maxRounds >= 1)
+  );
 }
 
 export async function setup(ctx: PluginContext): Promise<void> {
   const config = loadConfig(ctx.options);
   const chorusConfig = loadChorusConfig(ctx.options);
-  const client = createV2SessionClient(ctx);
 
-  const debaterPermissions = researchPermissions(config.enableDebaterTools);
-  const criticPermissions = researchPermissions(config.enableCriticTools);
-  const chorusPermissions = researchPermissions(chorusConfig.enableChorusTools);
+  const debaterPermissions = researchPermissions({
+    enabled: config.enableDebaterTools,
+    enableBash: config.enableBash,
+    enableWrite: config.enableWrite,
+    enableEdit: config.enableEdit,
+  });
+  const criticPermissions = researchPermissions({
+    enabled: config.enableCriticTools,
+    enableBash: config.enableBash,
+    enableWrite: config.enableWrite,
+    enableEdit: config.enableEdit,
+  });
+  const chorusPermissions = researchPermissions({
+    enabled: chorusConfig.enableChorusTools,
+    enableBash: chorusConfig.enableBash,
+    enableWrite: chorusConfig.enableWrite,
+    enableEdit: chorusConfig.enableEdit,
+  });
+
+  const clientFor = async (sessionID: string): Promise<SessionClient> => {
+    let directory: string = ctx.location.directory;
+    try {
+      const parent = await ctx.session.get({ sessionID });
+      directory = parent.location.directory;
+    } catch {
+      /* fall back to plugin location */
+    }
+    return createV2SessionClient(ctx, { directory });
+  };
 
   await ctx.tool.transform((editor) => {
     editor.add({
@@ -43,12 +78,21 @@ export async function setup(ctx: PluginContext): Promise<void> {
       input: roundtableInputSchema(config),
       execute: async (input, context) => {
         const args = input as ToolArgs;
-        const result = await handleRoundtable(client, config, {
-          query: args.query,
-          maxRounds: args.maxRounds,
-          hideLimit: args.hideLimit,
-          debug: args.debug,
-        }, context.signal);
+        if (!validMaxRounds(args.maxRounds)) {
+          return { content: "Invalid maxRounds: must be a positive integer or null." };
+        }
+        const client = await clientFor(context.sessionID);
+        const result = await handleRoundtable(
+          client,
+          config,
+          {
+            query: args.query,
+            maxRounds: args.maxRounds,
+            hideLimit: args.hideLimit ?? undefined,
+            debug: args.debug ?? undefined,
+          },
+          context.signal,
+        );
         return { content: result };
       },
     });
@@ -58,12 +102,21 @@ export async function setup(ctx: PluginContext): Promise<void> {
       input: chorusInputSchema(chorusConfig),
       execute: async (input, context) => {
         const args = input as ToolArgs;
-        const result = await handleChorus(client, chorusConfig, {
-          query: args.query,
-          maxRounds: args.maxRounds,
-          hideLimit: args.hideLimit,
-          debug: args.debug,
-        }, context.signal);
+        if (!validMaxRounds(args.maxRounds)) {
+          return { content: "Invalid maxRounds: must be a positive integer or null." };
+        }
+        const client = await clientFor(context.sessionID);
+        const result = await handleChorus(
+          client,
+          chorusConfig,
+          {
+            query: args.query,
+            maxRounds: args.maxRounds,
+            hideLimit: args.hideLimit ?? undefined,
+            debug: args.debug ?? undefined,
+          },
+          context.signal,
+        );
         return { content: result };
       },
     });
@@ -72,16 +125,17 @@ export async function setup(ctx: PluginContext): Promise<void> {
   await ctx.agent.transform((editor) => {
     for (const def of buildAgentDefinitions()) {
       const existing = editor.get(def.name);
-      const permissions = def.kind === "debater"
-        ? debaterPermissions
-        : def.kind === "critic"
-          ? criticPermissions
-          : chorusPermissions;
+      const permissions =
+        def.kind === "debater"
+          ? debaterPermissions
+          : def.kind === "critic"
+            ? criticPermissions
+            : chorusPermissions;
       editor.update(def.name, (agent) => {
         if (!existing) agent.mode = "subagent";
         agent.description = existing?.description ?? def.description;
-        agent.system = existing?.system ?? def.system;
-        agent.permissions = permissions.map((rule) => ({ ...rule }));
+        agent.system = existing?.system ?? toV2SystemPrompt(def.system);
+        agent.permissions = mergePermissions(permissions, existing?.permissions);
       });
     }
   });

@@ -61,13 +61,13 @@ export async function runLoop(
   try {
     for (const def of DEBATERS) {
       try {
-        const id = await client.createSession();
+        const id = await client.createSession(def.name);
         sessionPool[def.name] = id;
         ownedSessions.push(id);
       } catch { /* pool creation is best-effort; degrade to per-round sessions */ }
     }
     try {
-      const id = await client.createSession();
+      const id = await client.createSession("roundtable-critic");
       sessionPool["critic"] = id;
       ownedSessions.push(id);
     } catch { /* best-effort */ }
@@ -187,7 +187,7 @@ async function runDebateWithPool(
       maxRounds: config.maxRounds ?? SAFETY_CAP_ROUNDS,
       consensusHistory: state.consensusHistory,
       responses,
-    }, sessionPool["critic"]);
+    }, sessionPool["critic"], abortSignal);
 
     roundRecord.critic = criticResult;
     state.consensusHistory.push(criticResult.consensusScore);
@@ -275,7 +275,7 @@ async function runDebateWithPool(
     fullTranscript,
     debaterModels,
     criticModel,
-  }, sessionPool["critic"]);
+  }, sessionPool["critic"], abortSignal);
 
   return { state, synthesis, elapsedMs: Date.now() - state.startTime };
 }

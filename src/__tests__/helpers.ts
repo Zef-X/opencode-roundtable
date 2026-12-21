@@ -7,12 +7,14 @@ export interface PromptCall {
   sessionId: string;
   agent: string;
   prompt: string;
+  signal?: AbortSignal;
 }
 
 export type PromptHandler = (call: PromptCall) => Promise<SessionPromptResult> | SessionPromptResult;
 
 export class FakeSessionClient implements SessionClient {
   readonly created: string[] = [];
+  readonly createdAgents: Array<string | undefined> = [];
   readonly deleted: string[] = [];
   readonly aborted: string[] = [];
   readonly prompts: PromptCall[] = [];
@@ -23,9 +25,10 @@ export class FakeSessionClient implements SessionClient {
     this.handler = handler;
   }
 
-  async createSession(): Promise<string> {
+  async createSession(agent?: string): Promise<string> {
     const id = `session-${this.nextId++}`;
     this.created.push(id);
+    this.createdAgents.push(agent);
     return id;
   }
 

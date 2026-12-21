@@ -1,5 +1,13 @@
 // opencode-roundtable — Per-role system prompts and round-specific instructions
 
+export function toV2SystemPrompt(system: string): string {
+  return system
+    .replaceAll("`task`", "`subagent`")
+    .replaceAll('`subagent_type="<name>"`', '`agent="<name>"`')
+    .replaceAll("and task to delegate", "and subagent to delegate")
+    .replaceAll("via the task tool", "via the subagent tool");
+}
+
 // ── Debater system prompts ──────────────────────────────────────────────────
 //
 // Each prompt encodes the debater's epistemic position, what state/stance they

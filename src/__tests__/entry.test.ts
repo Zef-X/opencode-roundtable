@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { PluginInput } from "@opencode-ai/plugin";
 import plugin from "../index.js";
-import { SKEPTIC_SYSTEM } from "../prompts.js";
+import { SKEPTIC_SYSTEM, toV2SystemPrompt } from "../prompts.js";
 
 const CRITIC_STOP = JSON.stringify({
   consensusScore: 0.95,
@@ -40,7 +40,12 @@ function makeV2Ctx(
       calls.push({ method: "create", input });
       const id = `session-${++sessionCounter}`;
       messages.set(id, []);
+      if (input.agent) currentAgent.set(id, input.agent);
       return { id };
+    },
+    get: async (input: any) => {
+      calls.push({ method: "get", input });
+      return { id: input.sessionID, location: { directory: "/repo" } };
     },
     remove: async (input: any) => {
       calls.push({ method: "remove", input });
@@ -90,7 +95,7 @@ function makeV2Ctx(
   };
 
   const ctx = {
-    location: { directory: "/repo" },
+    location: { directory: "/plugin-dir" },
     options,
     session,
     tool: {
@@ -172,14 +177,20 @@ describe("dual plugin entry", () => {
     expect(roundtable.input.required).toEqual(["query"]);
     expect(roundtable.input.additionalProperties).toBe(false);
     expect(roundtable.input.properties.maxRounds.anyOf).toEqual([
-      { type: "number" },
+      { type: "integer", minimum: 1 },
+      { type: "null" },
+    ]);
+    expect(roundtable.input.properties.hideLimit.anyOf).toEqual([
+      { type: "boolean" },
       { type: "null" },
     ]);
 
     expect(agents.size).toBe(8);
     const skeptic = agents.get("roundtable-skeptic");
     expect(skeptic.mode).toBe("subagent");
-    expect(skeptic.system).toBe(SKEPTIC_SYSTEM);
+    expect(skeptic.system).toBe(toV2SystemPrompt(SKEPTIC_SYSTEM));
+    expect(skeptic.system).toContain("`subagent`");
+    expect(skeptic.system).not.toContain("`task`");
     expect(skeptic.permissions[0]).toEqual({
       action: "*",
       resource: "*",
@@ -200,27 +211,38 @@ describe("dual plugin entry", () => {
       resource: "*",
       effect: "allow",
     });
+    expect(skeptic.permissions).toContainEqual({
+      action: "shell",
+      resource: "*",
+      effect: "allow",
+    });
+    expect(skeptic.permissions).not.toContainEqual({
+      action: "edit",
+      resource: "*",
+      effect: "allow",
+    });
 
     const controller = new AbortController();
     const result = await roundtable.execute(
-      { query: "Should we ship?" },
-      { signal: controller.signal },
+      { query: "Should we ship?", hideLimit: null, debug: null },
+      { signal: controller.signal, sessionID: "parent-session" },
     );
     expect(result.content).toContain("Synthesized decision.");
-    expect(calls.filter((c) => c.method === "create")).toHaveLength(4);
-    expect(calls.filter((c) => c.method === "remove")).toHaveLength(4);
-    expect(
-      calls.filter((c) => c.method === "switchAgent").map((c) => c.input.agent),
-    ).toEqual([
+    const creates = calls.filter((c) => c.method === "create");
+    expect(creates).toHaveLength(4);
+    expect(creates.map((c) => c.input.agent)).toEqual([
       "roundtable-skeptic",
       "roundtable-pragmatist",
       "roundtable-architect",
       "roundtable-critic",
     ]);
+    expect(creates.every((c) => c.input.location.directory === "/repo")).toBe(true);
+    expect(calls.filter((c) => c.method === "remove")).toHaveLength(4);
+    expect(calls.filter((c) => c.method === "switchAgent")).toEqual([]);
 
     const chorusResult = await tools.get("chorus").execute(
       { query: "Brainstorm features" },
-      { signal: controller.signal },
+      { signal: controller.signal, sessionID: "parent-session" },
     );
     expect(chorusResult.content).toContain("Idea Harvest");
     expect(calls.filter((c) => c.method === "create")).toHaveLength(8);
@@ -253,6 +275,7 @@ describe("dual plugin entry", () => {
     expect(skeptic.system).toBe("User system");
     expect(skeptic.permissions).toEqual([
       { action: "*", resource: "*", effect: "deny" },
+      { action: "read", resource: "*", effect: "deny" },
     ]);
 
     const critic = agents.get("roundtable-critic");
@@ -264,6 +287,52 @@ describe("dual plugin entry", () => {
     expect(curator.permissions).toEqual([
       { action: "*", resource: "*", effect: "deny" },
     ]);
+  });
+
+  test("V2 setup strips the base policy and keeps user permission overrides last", async () => {
+    const existing = {
+      "roundtable-skeptic": {
+        id: "roundtable-skeptic",
+        mode: "subagent",
+        description: "d",
+        system: "s",
+        permissions: [
+          { action: "*", resource: "*", effect: "allow" },
+          { action: "read", resource: "*.env", effect: "ask" },
+          { action: "read", resource: "*.env.*", effect: "ask" },
+          { action: "read", resource: "*.env.example", effect: "allow" },
+          { action: "shell", resource: "*", effect: "deny" },
+        ],
+      },
+    };
+    const { ctx, agents } = makeV2Ctx({}, existing);
+    await plugin.setup(ctx as any);
+    const skeptic = agents.get("roundtable-skeptic");
+    expect(skeptic.permissions).toContainEqual({
+      action: "shell",
+      resource: "*",
+      effect: "allow",
+    });
+    expect(skeptic.permissions.at(-1)).toEqual({
+      action: "shell",
+      resource: "*",
+      effect: "deny",
+    });
+    expect(skeptic.permissions).not.toContainEqual({
+      action: "*",
+      resource: "*",
+      effect: "allow",
+    });
+  });
+
+  test("V2 setup wires write/edit opt-in flags", async () => {
+    const { ctx, agents } = makeV2Ctx({ enableWrite: true, enableEdit: false });
+    await plugin.setup(ctx as any);
+    expect(agents.get("roundtable-skeptic").permissions).toContainEqual({
+      action: "edit",
+      resource: "*",
+      effect: "allow",
+    });
   });
 
   test("V1 server returns hooks, merges config, and runs a roundtable", async () => {
@@ -279,7 +348,7 @@ describe("dual plugin entry", () => {
     expect(hooks.agent?.["roundtable-skeptic"]?.tools).toMatchObject({
       read: true,
       task: true,
-      bash: false,
+      bash: true,
       write: false,
       edit: false,
     });
@@ -305,6 +374,39 @@ describe("dual plugin entry", () => {
         agent: "roundtable-skeptic",
         parts: [{ type: "text", text: expect.any(String) }],
       },
+    });
+  });
+
+  test("V1 server disables all research tools and wires shell/write flags", async () => {
+    const { client } = makeV1Client();
+    const disabled = (await plugin.server(
+      { client, directory: "/repo" } as unknown as PluginInput,
+      {
+        enableDebaterTools: false,
+        enableCriticTools: false,
+        enableChorusTools: false,
+      },
+    )) as unknown as Record<string, any>;
+    expect(disabled.agent["roundtable-skeptic"].tools).toMatchObject({
+      read: false,
+      glob: false,
+      grep: false,
+      webfetch: false,
+      websearch: false,
+      task: false,
+      bash: false,
+      write: false,
+      edit: false,
+    });
+
+    const noShell = (await plugin.server(
+      { client, directory: "/repo" } as unknown as PluginInput,
+      { enableBash: false, enableWrite: true, enableEdit: true },
+    )) as unknown as Record<string, any>;
+    expect(noShell.agent["roundtable-skeptic"].tools).toMatchObject({
+      bash: false,
+      write: true,
+      edit: true,
     });
   });
 });

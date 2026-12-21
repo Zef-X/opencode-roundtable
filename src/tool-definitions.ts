@@ -38,11 +38,17 @@ export function roundtableInputSchema(
     properties: {
       query: { type: "string", description: ROUNDTABLE_QUERY_DESCRIPTION },
       maxRounds: {
-        anyOf: [{ type: "number" }, { type: "null" }],
+        anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }],
         description: roundtableMaxRoundsDescription(config),
       },
-      hideLimit: { type: "boolean", description: ROUNDTABLE_HIDE_LIMIT_DESCRIPTION },
-      debug: { type: "boolean", description: ROUNDTABLE_DEBUG_DESCRIPTION },
+      hideLimit: {
+        anyOf: [{ type: "boolean" }, { type: "null" }],
+        description: ROUNDTABLE_HIDE_LIMIT_DESCRIPTION,
+      },
+      debug: {
+        anyOf: [{ type: "boolean" }, { type: "null" }],
+        description: ROUNDTABLE_DEBUG_DESCRIPTION,
+      },
     },
     required: ["query"],
     additionalProperties: false,
@@ -57,11 +63,17 @@ export function chorusInputSchema(
     properties: {
       query: { type: "string", description: CHORUS_QUERY_DESCRIPTION },
       maxRounds: {
-        anyOf: [{ type: "number" }, { type: "null" }],
+        anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }],
         description: chorusMaxRoundsDescription(config),
       },
-      hideLimit: { type: "boolean", description: CHORUS_HIDE_LIMIT_DESCRIPTION },
-      debug: { type: "boolean", description: CHORUS_DEBUG_DESCRIPTION },
+      hideLimit: {
+        anyOf: [{ type: "boolean" }, { type: "null" }],
+        description: CHORUS_HIDE_LIMIT_DESCRIPTION,
+      },
+      debug: {
+        anyOf: [{ type: "boolean" }, { type: "null" }],
+        description: CHORUS_DEBUG_DESCRIPTION,
+      },
     },
     required: ["query"],
     additionalProperties: false,

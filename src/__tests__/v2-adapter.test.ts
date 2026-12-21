@@ -1,76 +1,161 @@
 import { describe, expect, test } from "bun:test";
 import type { Plugin } from "@opencode/plugin";
 import { createV2SessionClient } from "../v2-adapter.js";
+import { isAbortError } from "../session-client.js";
 
 type AnyRecord = Record<string, any>;
 type PluginContext = Plugin.Context;
+type MockMessage = Record<string, any>;
 
-function ctxWith(overrides: AnyRecord = {}): {
-  ctx: PluginContext;
-  calls: Array<{ method: string; input: unknown }>;
-} {
-  const calls: Array<{ method: string; input: unknown }> = [];
-  const record = (method: string, input: unknown) => {
-    calls.push({ method, input });
+interface MockControls {
+  appendMessage(sessionID: string, message: MockMessage): void;
+  appendReply(sessionID: string): void;
+  setMessages(sessionID: string, messages: MockMessage[]): void;
+}
+
+interface MockBehavior {
+  initialMessages?: MockMessage[];
+  promptId?: string;
+  skipPromptMessage?: boolean;
+  promptMessage?: (inboxId: string, input: AnyRecord) => MockMessage | null;
+  replyMessages?: (inboxId: string, input: AnyRecord) => MockMessage[];
+  promptOverride?: (input: AnyRecord) => unknown;
+  waitOverride?: (input: AnyRecord, controls: MockControls) => Promise<void> | void;
+  contextOverride?: (callIndex: number, sessionID: string) => MockMessage[] | null;
+  interruptOverride?: (input: AnyRecord) => unknown;
+}
+
+function assistant(
+  id: string,
+  text: string,
+  extra: AnyRecord = {},
+): MockMessage {
+  return {
+    id,
+    type: "assistant",
+    content: [{ type: "text", text }],
+    tokens: { input: 11, output: 22, reasoning: 0, cache: { read: 0, write: 0 } },
+    ...extra,
   };
-  const session: AnyRecord = {
-    create: async (input: unknown) => {
-      record("create", input);
-      return { id: "s-1" };
+}
+
+function idle(id: string, outcome = "succeeded", extra: AnyRecord = {}): MockMessage {
+  return { id, type: "idle", outcome, ...extra };
+}
+
+function ctxWith(behavior: MockBehavior = {}): {
+  ctx: PluginContext;
+  calls: Array<{ method: string; input: AnyRecord }>;
+  controls: MockControls;
+} {
+  const calls: Array<{ method: string; input: AnyRecord }> = [];
+  const sessions = new Map<string, MockMessage[]>();
+  const pending = new Map<string, { inboxId: string; input: AnyRecord }>();
+  let sessionCounter = 0;
+  let messageCounter = 0;
+  let contextCalls = 0;
+
+  const record = (method: string, input: unknown) => {
+    calls.push({ method, input: input as AnyRecord });
+  };
+  const ensure = (sessionID: string): MockMessage[] => {
+    if (!sessions.has(sessionID)) {
+      sessions.set(sessionID, [...(behavior.initialMessages ?? [])]);
+    }
+    return sessions.get(sessionID)!;
+  };
+  const replyFor = (inboxId: string, input: AnyRecord): MockMessage[] => {
+    if (behavior.replyMessages) return behavior.replyMessages(inboxId, input);
+    return [
+      assistant(`m-assistant-${++messageCounter}`, "new answer"),
+      idle(`m-idle-${++messageCounter}`),
+    ];
+  };
+  const controls: MockControls = {
+    appendMessage(sessionID, message) {
+      ensure(sessionID).push(message);
     },
-    remove: async (input: unknown) => {
+    appendReply(sessionID) {
+      const waiting = pending.get(sessionID);
+      if (!waiting) return;
+      ensure(sessionID).push(...replyFor(waiting.inboxId, waiting.input));
+      pending.delete(sessionID);
+    },
+    setMessages(sessionID, messages) {
+      sessions.set(sessionID, [...messages]);
+    },
+  };
+
+  const session: AnyRecord = {
+    create: async (input: AnyRecord) => {
+      record("create", input);
+      const id = `s-${++sessionCounter}`;
+      sessions.set(id, [...(behavior.initialMessages ?? [])]);
+      return { id };
+    },
+    remove: async (input: AnyRecord) => {
       record("remove", input);
     },
-    interrupt: async (input: unknown) => {
+    interrupt: async (input: AnyRecord) => {
       record("interrupt", input);
+      if (behavior.interruptOverride) {
+        return await behavior.interruptOverride(input);
+      }
       return { interrupted: true };
     },
-    switchAgent: async (input: unknown) => {
+    switchAgent: async (input: AnyRecord) => {
       record("switchAgent", input);
     },
-    prompt: async (input: unknown) => {
+    prompt: async (input: AnyRecord) => {
       record("prompt", input);
-      return { id: "m-user" };
+      if (behavior.promptOverride) return await behavior.promptOverride(input);
+      const id = behavior.promptId ?? `m-user-${++messageCounter}`;
+      if (!behavior.skipPromptMessage) {
+        const message = behavior.promptMessage
+          ? behavior.promptMessage(id, input)
+          : { id, type: "user", text: input.text };
+        if (message) ensure(input.sessionID).push(message);
+      }
+      pending.set(input.sessionID, { inboxId: id, input });
+      return { id };
     },
-    wait: async (input: unknown) => {
+    wait: async (input: AnyRecord) => {
       record("wait", input);
+      if (behavior.waitOverride) {
+        await behavior.waitOverride(input, controls);
+        return;
+      }
+      controls.appendReply(input.sessionID);
     },
-    context: async (input: unknown) => {
+    context: async (input: AnyRecord) => {
       record("context", input);
-      return [
-        { id: "m-old-user", type: "user" },
-        { id: "m-old-assistant", type: "assistant", content: [{ type: "text", text: "old" }] },
-        { id: "m-user", type: "user" },
-        {
-          id: "m-assistant",
-          type: "assistant",
-          content: [
-            { type: "reasoning", text: "hidden" },
-            { type: "text", text: "new " },
-            { type: "tool", name: "read" },
-            { type: "text", text: "answer" },
-          ],
-          tokens: { input: 11, output: 22, reasoning: 0, cache: { read: 0, write: 0 } },
-        },
-        { id: "m-idle", type: "idle", outcome: "succeeded" },
-      ];
+      contextCalls++;
+      if (behavior.contextOverride) {
+        const custom = behavior.contextOverride(contextCalls, input.sessionID);
+        if (custom !== null) return custom;
+      }
+      return [...ensure(input.sessionID)];
     },
-    ...overrides,
   };
+
   return {
     ctx: { location: { directory: "/repo" }, session } as unknown as PluginContext,
     calls,
+    controls,
   };
 }
 
 describe("V2 session client adapter", () => {
-  test("creates sessions at the plugin location", async () => {
+  test("creates sessions at the plugin location with the bound agent", async () => {
     const { ctx, calls } = ctxWith();
     const adapter = createV2SessionClient(ctx);
-    await expect(adapter.createSession()).resolves.toBe("s-1");
+    await expect(adapter.createSession("roundtable-skeptic")).resolves.toBe("s-1");
     expect(calls[0]).toEqual({
       method: "create",
-      input: { location: { directory: "/repo" } },
+      input: {
+        location: { directory: "/repo" },
+        agent: "roundtable-skeptic",
+      },
     });
   });
 
@@ -85,32 +170,32 @@ describe("V2 session client adapter", () => {
     ]);
   });
 
-  test("switches agent once, queues prompt, waits, and extracts assistant text", async () => {
-    const { ctx, calls } = ctxWith();
+  test("binds agent at creation and does not switchAgent on prompt", async () => {
+    const { ctx, calls } = ctxWith({
+      initialMessages: [
+        { id: "m-old-user", type: "user" },
+        assistant("m-old-assistant", "old"),
+      ],
+    });
     const adapter = createV2SessionClient(ctx);
+    const sessionId = await adapter.createSession("roundtable-skeptic");
 
     const first = await adapter.promptAgent({
-      sessionId: "s-1",
+      sessionId,
       agent: "roundtable-skeptic",
       prompt: "argue",
     });
     const second = await adapter.promptAgent({
-      sessionId: "s-1",
+      sessionId,
       agent: "roundtable-skeptic",
       prompt: "revise",
     });
 
     expect(first.text).toBe("new answer");
-    expect(first.tokens?.input).toBe(11);
-    expect(first.tokens?.output).toBe(22);
+    expect(first.tokens).toEqual({ input: 11, output: 22 });
     expect(first.error).toBeNull();
     expect(second.error).toBeNull();
-    expect(calls.filter((c) => c.method === "switchAgent")).toEqual([
-      {
-        method: "switchAgent",
-        input: { sessionID: "s-1", agent: "roundtable-skeptic" },
-      },
-    ]);
+    expect(calls.filter((c) => c.method === "switchAgent")).toEqual([]);
     expect(calls.filter((c) => c.method === "prompt")).toEqual([
       {
         method: "prompt",
@@ -122,12 +207,144 @@ describe("V2 session client adapter", () => {
       },
     ]);
     expect(calls.filter((c) => c.method === "wait")).toHaveLength(2);
-    expect(calls.filter((c) => c.method === "context")).toHaveLength(2);
+    expect(calls.filter((c) => c.method === "context")).toHaveLength(4);
   });
 
-  test("uses the last user message when inbox id is absent from context", async () => {
+  test("falls back to switchAgent when the session was created without an agent", async () => {
+    const { ctx, calls } = ctxWith({
+      initialMessages: [{ id: "m-old-user", type: "user" }],
+    });
+    const adapter = createV2SessionClient(ctx);
+    const sessionId = await adapter.createSession();
+
+    await adapter.promptAgent({
+      sessionId,
+      agent: "roundtable-skeptic",
+      prompt: "argue",
+    });
+    await adapter.promptAgent({
+      sessionId,
+      agent: "roundtable-skeptic",
+      prompt: "revise",
+    });
+
+    expect(calls.filter((c) => c.method === "switchAgent")).toEqual([
+      {
+        method: "switchAgent",
+        input: { sessionID: "s-1", agent: "roundtable-skeptic" },
+      },
+    ]);
+  });
+
+  test("sums tokens and prefers the final non-empty assistant message", async () => {
+    let messageCounter = 0;
     const { ctx } = ctxWith({
-      prompt: async () => ({ id: "m-missing" }),
+      initialMessages: [{ id: "m-old-user", type: "user" }],
+      replyMessages: () => [
+        assistant("m-step-1", "intermediate ", {
+          content: [
+            { type: "text", text: "intermediate " },
+            { type: "tool", id: "t-1", name: "read", state: { status: "completed", content: [] } },
+          ],
+          tokens: { input: 5, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
+        }),
+        assistant(`m-step-2-${++messageCounter}`, "final answer", {
+          tokens: { input: 6, output: 12, reasoning: 0, cache: { read: 0, write: 0 } },
+        }),
+        idle("m-idle-1"),
+      ],
+    });
+    const adapter = createV2SessionClient(ctx);
+    const result = await adapter.promptAgent({
+      sessionId: "s-1",
+      agent: "roundtable-skeptic",
+      prompt: "argue",
+    });
+    expect(result.text).toBe("final answer");
+    expect(result.tokens).toEqual({ input: 11, output: 22 });
+    expect(result.error).toBeNull();
+  });
+
+  test("falls back to earlier assistant text when the final step has no text", async () => {
+    const { ctx } = ctxWith({
+      initialMessages: [{ id: "m-old-user", type: "user" }],
+      replyMessages: () => [
+        assistant("m-step-1", "partial answer"),
+        {
+          id: "m-step-2",
+          type: "assistant",
+          content: [{ type: "reasoning", text: "hidden" }],
+          finish: "stop",
+          tokens: { input: 3, output: 4, reasoning: 0, cache: { read: 0, write: 0 } },
+        },
+        idle("m-idle-1"),
+      ],
+    });
+    const adapter = createV2SessionClient(ctx);
+    const result = await adapter.promptAgent({
+      sessionId: "s-1",
+      agent: "roundtable-skeptic",
+      prompt: "argue",
+    });
+    expect(result.text).toBe("partial answer");
+    expect(result.error).toBeNull();
+  });
+
+  test("never returns stale text when the prompt id is absent from context", async () => {
+    const { ctx } = ctxWith({
+      initialMessages: [
+        { id: "m-old-user", type: "user" },
+        assistant("m-old-assistant", "stale answer"),
+      ],
+      promptId: "m-missing",
+      skipPromptMessage: true,
+      waitOverride: () => {},
+    });
+    const adapter = createV2SessionClient(ctx);
+    const result = await adapter.promptAgent({
+      sessionId: "s-1",
+      agent: "roundtable-skeptic",
+      prompt: "argue",
+    });
+    expect(result.text).toBe("");
+    expect(result.error?.name).toBe("no_response");
+  });
+
+  test("returns correlation_failed when the pre-prompt anchor disappears", async () => {
+    const { ctx } = ctxWith({
+      initialMessages: [
+        { id: "m-old-user", type: "user" },
+        assistant("m-old-assistant", "old"),
+      ],
+      promptId: "m-missing",
+      skipPromptMessage: true,
+      waitOverride: () => {},
+      contextOverride: (callIndex) => {
+        if (callIndex === 1) return null;
+        return [{ id: "m-other", type: "user" }];
+      },
+    });
+    const adapter = createV2SessionClient(ctx);
+    const result = await adapter.promptAgent({
+      sessionId: "s-1",
+      agent: "roundtable-skeptic",
+      prompt: "argue",
+    });
+    expect(result.text).toBe("");
+    expect(result.error?.name).toBe("correlation_failed");
+  });
+
+  test("retries when wait resolves before the queued prompt is admitted", async () => {
+    let waits = 0;
+    const { ctx } = ctxWith({
+      initialMessages: [
+        { id: "m-old-user", type: "user" },
+        assistant("m-old-assistant", "old"),
+      ],
+      waitOverride: (input, controls) => {
+        waits++;
+        if (waits > 1) controls.appendReply(input.sessionID);
+      },
     });
     const adapter = createV2SessionClient(ctx);
     const result = await adapter.promptAgent({
@@ -136,12 +353,80 @@ describe("V2 session client adapter", () => {
       prompt: "argue",
     });
     expect(result.text).toBe("new answer");
+    expect(result.error).toBeNull();
+    expect(waits).toBeGreaterThan(1);
   });
 
-  test("maps assistant errors, idle errors, and missing responses", async () => {
+  test("waits for a running subagent tool before returning", async () => {
+    let waits = 0;
+    const { ctx, controls } = ctxWith({
+      initialMessages: [{ id: "m-old-user", type: "user" }],
+      waitOverride: (input) => {
+        waits++;
+        if (waits === 1) {
+          const list = [
+            { id: "m-old-user", type: "user" },
+            {
+              id: "m-step-1",
+              type: "assistant",
+              content: [
+                {
+                  type: "tool",
+                  id: "t-sub",
+                  name: "subagent",
+                  state: { status: "running", input: {}, metadata: {} },
+                },
+              ],
+              finish: "tool-calls",
+              tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+            },
+            idle("m-idle-1"),
+          ];
+          controls.setMessages(input.sessionID, list);
+          return;
+        }
+        const list = [
+          { id: "m-old-user", type: "user" },
+          {
+            id: "m-step-1",
+            type: "assistant",
+            content: [
+              {
+                type: "tool",
+                id: "t-sub",
+                name: "subagent",
+                state: {
+                  status: "completed",
+                  input: {},
+                  content: [{ type: "text", text: "child report" }],
+                  metadata: {},
+                },
+              },
+            ],
+            finish: "tool-calls",
+            tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+          },
+          assistant("m-step-2", "final answer", { finish: "stop" }),
+          idle("m-idle-2"),
+        ];
+        controls.setMessages(input.sessionID, list);
+      },
+    });
+    const adapter = createV2SessionClient(ctx);
+    const result = await adapter.promptAgent({
+      sessionId: "s-1",
+      agent: "roundtable-skeptic",
+      prompt: "argue",
+    });
+    expect(result.text).toBe("final answer");
+    expect(result.error).toBeNull();
+    expect(waits).toBeGreaterThan(1);
+  });
+
+  test("maps assistant errors, idle errors, interrupted outcomes, and missing responses", async () => {
     const errorCtx = ctxWith({
-      context: async () => [
-        { id: "m-user", type: "user" },
+      initialMessages: [{ id: "m-old-user", type: "user" }],
+      replyMessages: () => [
         {
           id: "m-assistant",
           type: "assistant",
@@ -157,21 +442,68 @@ describe("V2 session client adapter", () => {
     });
     expect(errorResult.error).toEqual({ name: "context_overflow", message: "too big" });
 
-    const idleCtx = ctxWith({
-      context: async () => [
-        { id: "m-user", type: "user" },
-        { id: "m-idle", type: "idle", outcome: "failed", error: { type: "provider_error", message: "boom" } },
+    const idleErrorCtx = ctxWith({
+      initialMessages: [{ id: "m-old-user", type: "user" }],
+      replyMessages: () => [
+        assistant("m-assistant", "partial answer"),
+        idle("m-idle", "failed", { error: { type: "provider_error", message: "boom" } }),
       ],
     });
-    const idleResult = await createV2SessionClient(idleCtx.ctx).promptAgent({
+    const idleErrorResult = await createV2SessionClient(idleErrorCtx.ctx).promptAgent({
       sessionId: "s-1",
       agent: "a",
       prompt: "p",
     });
-    expect(idleResult.error).toEqual({ name: "provider_error", message: "boom" });
+    expect(idleErrorResult.text).toBe("");
+    expect(idleErrorResult.error).toEqual({ name: "provider_error", message: "boom" });
+
+    const interruptedCtx = ctxWith({
+      initialMessages: [{ id: "m-old-user", type: "user" }],
+      replyMessages: () => [
+        assistant("m-assistant", "partial answer"),
+        idle("m-idle", "interrupted"),
+      ],
+    });
+    const interruptedResult = await createV2SessionClient(interruptedCtx.ctx).promptAgent({
+      sessionId: "s-1",
+      agent: "a",
+      prompt: "p",
+    });
+    expect(interruptedResult.text).toBe("");
+    expect(interruptedResult.error?.name).toBe("interrupted");
+    expect(isAbortError(interruptedResult.error?.message ?? "", interruptedResult.error?.name)).toBe(true);
+
+    const lengthCtx = ctxWith({
+      initialMessages: [{ id: "m-old-user", type: "user" }],
+      replyMessages: () => [
+        assistant("m-assistant", "cut off", { finish: "length" }),
+        idle("m-idle"),
+      ],
+    });
+    const lengthResult = await createV2SessionClient(lengthCtx.ctx).promptAgent({
+      sessionId: "s-1",
+      agent: "a",
+      prompt: "p",
+    });
+    expect(lengthResult.error?.name).toBe("truncated");
+
+    const filteredCtx = ctxWith({
+      initialMessages: [{ id: "m-old-user", type: "user" }],
+      replyMessages: () => [
+        assistant("m-assistant", "filtered", { finish: "content-filter" }),
+        idle("m-idle"),
+      ],
+    });
+    const filteredResult = await createV2SessionClient(filteredCtx.ctx).promptAgent({
+      sessionId: "s-1",
+      agent: "a",
+      prompt: "p",
+    });
+    expect(filteredResult.error?.name).toBe("content_filtered");
 
     const emptyCtx = ctxWith({
-      context: async () => [{ id: "m-user", type: "user" }],
+      initialMessages: [{ id: "m-old-user", type: "user" }],
+      replyMessages: () => [idle("m-idle")],
     });
     const emptyResult = await createV2SessionClient(emptyCtx.ctx).promptAgent({
       sessionId: "s-1",
@@ -181,9 +513,23 @@ describe("V2 session client adapter", () => {
     expect(emptyResult.error?.name).toBe("no_response");
   });
 
+  test("returns aborted before prompting when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const { ctx, calls } = ctxWith();
+    const result = await createV2SessionClient(ctx).promptAgent({
+      sessionId: "s-1",
+      agent: "a",
+      prompt: "p",
+      signal: controller.signal,
+    });
+    expect(result.error?.name).toBe("aborted");
+    expect(calls.filter((c) => c.method === "prompt")).toEqual([]);
+  });
+
   test("maps thrown errors", async () => {
     const { ctx } = ctxWith({
-      prompt: async () => {
+      promptOverride: async () => {
         throw new Error("connection lost");
       },
     });

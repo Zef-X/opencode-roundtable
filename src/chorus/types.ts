@@ -18,6 +18,12 @@ export interface ChorusConfig {
   debug: boolean;
   /** Give brainstormers read-only research tools. */
   enableChorusTools: boolean;
+  /** Allow shell commands (bash/shell) in addition to research tools. */
+  enableBash: boolean;
+  /** Allow writing files via write/edit. */
+  enableWrite: boolean;
+  /** Allow editing files. */
+  enableEdit: boolean;
 }
 
 export const SAFETY_CAP_ROUNDS = 12;
@@ -48,6 +54,9 @@ export const DEFAULT_CHORUS_CONFIG: ChorusConfig = {
   curatorModel: null,
   debug: false,
   enableChorusTools: true,
+  enableBash: true,
+  enableWrite: false,
+  enableEdit: false,
 };
 
 const MODE_PRESETS: Record<string, Partial<ChorusConfig>> = {

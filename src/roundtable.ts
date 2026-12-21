@@ -19,8 +19,8 @@ export async function handleRoundtable(
 ): Promise<string> {
   const effectiveConfig: RoundtableConfig = { ...config };
   if (args.maxRounds !== undefined) effectiveConfig.maxRounds = args.maxRounds;
-  if (args.hideLimit !== undefined) effectiveConfig.hideRoundLimit = args.hideLimit;
-  if (args.debug !== undefined) effectiveConfig.debug = args.debug;
+  if (typeof args.hideLimit === "boolean") effectiveConfig.hideRoundLimit = args.hideLimit;
+  if (typeof args.debug === "boolean") effectiveConfig.debug = args.debug;
 
   const startNote = `[roundtable] Running multi-agent debate on: "${args.query.slice(0, 100)}${args.query.length > 100 ? "…" : ""}"\n`;
   let output = startNote;

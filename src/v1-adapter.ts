@@ -24,7 +24,7 @@ export function createV1SessionClient(
   directory: string,
 ): SessionClient {
   return {
-    async createSession() {
+    async createSession(_agent) {
       const result = await client.session.create({ query: { directory } });
       if (result.error) throw new Error(JSON.stringify(result.error));
       if (!result.data?.id) throw new Error("session creation returned no id");
@@ -41,14 +41,31 @@ export function createV1SessionClient(
       if (result.error) throw new Error(JSON.stringify(result.error));
     },
 
-    async promptAgent({ sessionId, agent, prompt }): Promise<SessionPromptResult> {
+    async promptAgent({ sessionId, agent, prompt, signal }): Promise<SessionPromptResult> {
+      let abortListener: (() => void) | undefined;
       try {
+        if (signal?.aborted) {
+          return {
+            text: "",
+            error: sessionError("aborted", "prompt aborted before start"),
+          };
+        }
+        if (signal) {
+          abortListener = () => {
+            void client.session
+              .abort({ path: { id: sessionId } })
+              .catch(() => {});
+          };
+          signal.addEventListener("abort", abortListener, { once: true });
+        }
+
         const result = await client.session.prompt({
           path: { id: sessionId },
           body: {
-            agent, // OpenCode uses the agent's prompt as its system message
+            agent,
             parts: [{ type: "text", text: prompt }],
           },
+          ...(signal ? { signal } : {}),
         });
         if (result.error) {
           return { text: "", error: unknownError(result.error) };
@@ -73,6 +90,10 @@ export function createV1SessionClient(
         return { text, tokens: info.tokens, error: null };
       } catch (e) {
         return { text: "", error: unknownError(e) };
+      } finally {
+        if (signal && abortListener) {
+          signal.removeEventListener("abort", abortListener);
+        }
       }
     },
   };

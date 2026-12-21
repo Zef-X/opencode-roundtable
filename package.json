@@ -21,6 +21,7 @@
     "build": "bun build src/index.ts --outdir dist --target node --format esm --external @opencode-ai/plugin --external @opencode-ai/sdk --external @opencode/plugin",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
+    "smoke:v2": "node scripts/v2-smoke.mjs",
     "dev": "bun run build --watch"
   },
   "keywords": [
@@ -41,7 +42,19 @@
   "license": "MIT",
   "peerDependencies": {
     "@opencode-ai/plugin": "^1.2.15",
-    "@opencode-ai/sdk": "^1.2.15"
+    "@opencode-ai/sdk": "^1.2.15",
+    "@opencode/plugin": "^2.5.1"
+  },
+  "peerDependenciesMeta": {
+    "@opencode-ai/plugin": {
+      "optional": true
+    },
+    "@opencode-ai/sdk": {
+      "optional": true
+    },
+    "@opencode/plugin": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@opencode/plugin": "2.5.1",

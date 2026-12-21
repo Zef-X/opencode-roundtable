@@ -22,13 +22,42 @@ const home = path.join(root, "home");
 const project = path.join(root, "project");
 const pluginDir = path.join(project, "plugin");
 const pluginDist = path.join(pluginDir, "dist");
+const probeDir = path.join(project, "probe");
+const probeDist = path.join(probeDir, "dist");
+const toolsFile = path.join(root, "tools.json");
 
 fs.mkdirSync(pluginDist, { recursive: true });
+fs.mkdirSync(probeDist, { recursive: true });
 fs.mkdirSync(home, { recursive: true });
 fs.copyFileSync(distFile, path.join(pluginDist, "index.js"));
 fs.copyFileSync(
   path.join(repoRoot, "package.json"),
   path.join(pluginDir, "package.json"),
+);
+fs.writeFileSync(
+  path.join(probeDir, "package.json"),
+  JSON.stringify(
+    {
+      name: "v2-smoke-probe",
+      version: "1.0.0",
+      type: "module",
+      exports: { ".": "./dist/index.js" },
+    },
+    null,
+    2,
+  ),
+);
+fs.writeFileSync(
+  path.join(probeDist, "index.js"),
+  `import fs from "node:fs";
+export default {
+  id: "v2-smoke-probe",
+  async setup(ctx) {
+    const tools = await ctx.tool.list();
+    fs.writeFileSync(${JSON.stringify(toolsFile)}, JSON.stringify(tools.map((tool) => tool.name ?? tool.id)));
+  },
+};
+`,
 );
 fs.writeFileSync(
   path.join(project, "package.json"),
@@ -39,7 +68,10 @@ fs.writeFileSync(
   JSON.stringify(
     {
       $schema: "https://opencode.ai/config.json",
-      plugins: [{ package: "./plugin", options: {} }],
+      plugins: [
+        { package: "./plugin", options: {} },
+        { package: "./probe", options: {} },
+      ],
       agents: {
         "roundtable-skeptic": {
           permissions: [
@@ -53,16 +85,32 @@ fs.writeFileSync(
   ),
 );
 
+const childEnv = {
+  ...process.env,
+  HOME: home,
+  XDG_CONFIG_HOME: path.join(home, ".config"),
+  XDG_DATA_HOME: path.join(home, ".local", "share"),
+  XDG_CACHE_HOME: path.join(home, ".cache"),
+  XDG_STATE_HOME: path.join(home, ".local", "state"),
+};
+for (const key of Object.keys(childEnv)) {
+  if (key.startsWith("OPENCODE")) delete childEnv[key];
+}
+
 const logs = [];
+let spawnError;
 const child = spawn(
   v2Bin,
   ["serve", "--hostname", "127.0.0.1", "--port", "0"],
   {
     cwd: project,
-    env: { ...process.env, HOME: home },
+    env: childEnv,
     stdio: ["ignore", "pipe", "pipe"],
   },
 );
+child.on("error", (error) => {
+  spawnError = error;
+});
 child.stdout.on("data", (chunk) => logs.push(String(chunk)));
 child.stderr.on("data", (chunk) => logs.push(String(chunk)));
 
@@ -75,8 +123,11 @@ try {
     serverUrl ??= text.match(/server listening on (http:\/\/[^\s]+)/)?.[1];
     password ??= text.match(/^server password (\S+)/m)?.[1];
     if (serverUrl && password) break;
-    if (child.exitCode !== null) break;
+    if (spawnError || child.exitCode !== null) break;
     await sleep(100);
+  }
+  if (spawnError) {
+    throw new Error(`Failed to start V2 server: ${spawnError.message}`);
   }
   if (!serverUrl || !password) {
     throw new Error(`V2 server did not start.\n${logs.join("")}`);
@@ -108,8 +159,11 @@ try {
   for (let attempt = 0; attempt < 100; attempt++) {
     agents = await getAgents();
     if (expected.every((id) => agents.some((agent) => agent.id === id))) break;
-    if (child.exitCode !== null) break;
+    if (spawnError || child.exitCode !== null) break;
     await sleep(200);
+  }
+  if (spawnError) {
+    throw new Error(`V2 server failed: ${spawnError.message}`);
   }
   const ids = agents.map((agent) => agent.id);
   const missing = expected.filter((id) => !ids.includes(id));
@@ -146,12 +200,40 @@ try {
   if (skeptic.permissions.some((rule) => rule.action === "*" && rule.effect === "allow")) {
     throw new Error("V2 base policy was not stripped");
   }
-  console.log(`V2 smoke passed: ${ids.length} agents loaded (${ids.join(", ")})`);
+
+  let tools;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (fs.existsSync(toolsFile)) {
+      tools = JSON.parse(fs.readFileSync(toolsFile, "utf8"));
+      break;
+    }
+    if (spawnError || child.exitCode !== null) break;
+    await sleep(100);
+  }
+  if (!tools) {
+    throw new Error(`Probe did not report tools.\n${logs.join("")}`);
+  }
+  for (const name of ["roundtable", "chorus"]) {
+    if (!tools.includes(name)) {
+      throw new Error(`Missing tool ${name}; got ${tools.join(", ")}`);
+    }
+  }
+
+  console.log(`V2 smoke passed: ${ids.length} agents and tools [${tools.join(", ")}] loaded`);
 } finally {
-  child.kill("SIGTERM");
-  await Promise.race([
-    new Promise((resolve) => child.once("exit", resolve)),
-    sleep(3000),
-  ]);
-  fs.rmSync(root, { recursive: true, force: true });
+  try {
+    if (child.pid && child.exitCode === null && child.signalCode === null && !spawnError) {
+      const exited = new Promise((resolve) => child.once("exit", resolve));
+      child.kill("SIGTERM");
+      await Promise.race([exited, sleep(3000)]);
+    }
+  } catch {
+    /* best-effort */
+  } finally {
+    try {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    } catch {
+      /* best-effort */
+    }
+  }
 }

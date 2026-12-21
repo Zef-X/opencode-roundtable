@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { PluginInput } from "@opencode-ai/plugin";
 import plugin from "../index.js";
 import { SKEPTIC_SYSTEM, toV2SystemPrompt } from "../prompts.js";
+import { updateBackgroundCounts } from "../v2.js";
 
 const CRITIC_STOP = JSON.stringify({
   consensusScore: 0.95,
@@ -324,6 +325,24 @@ describe("dual plugin entry", () => {
       resource: "*",
       effect: "allow",
     });
+  });
+
+  test("V2 background tracking only counts jobs owned by the idle session", () => {
+    const counts = new Map<string, number>();
+    updateBackgroundCounts(counts, {
+      sessionID: "parent",
+      background: [{ sessionID: "child" }],
+    });
+    expect(counts.has("parent")).toBe(false);
+
+    updateBackgroundCounts(counts, {
+      sessionID: "parent",
+      background: [{ sessionID: "parent" }, { sessionID: "child" }],
+    });
+    expect(counts.get("parent")).toBe(1);
+
+    updateBackgroundCounts(counts, { sessionID: "parent", background: [] });
+    expect(counts.has("parent")).toBe(false);
   });
 
   test("V2 setup wires write/edit opt-in flags", async () => {

@@ -37,6 +37,18 @@ function validMaxRounds(maxRounds: number | null | undefined): boolean {
   );
 }
 
+export function updateBackgroundCounts(
+  backgroundCounts: Map<string, number>,
+  event: { sessionID: string; background: readonly { sessionID: string }[] },
+): void {
+  const owned = event.background.filter((item) => item.sessionID === event.sessionID);
+  if (owned.length > 0) {
+    backgroundCounts.set(event.sessionID, owned.length);
+  } else {
+    backgroundCounts.delete(event.sessionID);
+  }
+}
+
 export async function setup(ctx: PluginContext): Promise<void> {
   const config = loadConfig(ctx.options);
   const chorusConfig = loadChorusConfig(ctx.options);
@@ -63,14 +75,7 @@ export async function setup(ctx: PluginContext): Promise<void> {
   const backgroundCounts = new Map<string, number>();
   try {
     await ctx.session.hook("experimental.idle", (event) => {
-      const owned = event.background.filter(
-        (item) => item.sessionID === event.sessionID,
-      );
-      if (owned.length > 0) {
-        backgroundCounts.set(event.sessionID, owned.length);
-      } else {
-        backgroundCounts.delete(event.sessionID);
-      }
+      updateBackgroundCounts(backgroundCounts, event);
     });
   } catch {
     /* hook unavailable */

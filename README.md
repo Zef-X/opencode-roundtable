@@ -217,7 +217,9 @@ By default, all three debaters and the critic get research tools plus shell acce
 In OpenCode 2.x, the same policy is expressed as ordered `permissions` rules on
 the generated agents: `read`, `glob`, `grep`, `webfetch`, `websearch`, `subagent`,
 `external_directory`, and `shell` (when `enableBash` is true) are allowed; `edit` is
-allowed when `enableWrite` or `enableEdit` is true. `.env` reads still ask.
+allowed when `enableWrite` or `enableEdit` is true. In OpenCode 2.x, write/edit/patch
+share that single `edit` action, so either flag enables all three; in OpenCode 1.x
+the flags remain separate. `.env` reads still ask.
 The same `enableDebaterTools`, `enableCriticTools`, and `enableChorusTools` options
 deny all research actions for the relevant agents when set to `false`.
 User-configured per-agent permissions are preserved, with the V2 base policy stripped

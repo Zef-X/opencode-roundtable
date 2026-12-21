@@ -228,7 +228,9 @@ need it to verify claims, run tests, and inspect repository state. `write` and `
 remain opt-in via `enableWrite` / `enableEdit` so debates do not modify files unless
 you ask for it. In OpenCode 2.x, the explicit allow rules avoid permission prompts
 for the fire-and-forget debate UX; in OpenCode 1.x, shell access remains subject to
-your session permission policy.
+your session permission policy. Upgrading from 0.3.x: `enableBash` existed but was
+ignored there, so V1 agents previously had `bash` disabled; it is now honored and
+defaults to `true` — set `enableBash: false` to restore read-only behavior.
 
 System prompts explicitly tell each agent to use these tools early ("a skeptical position backed by file paths and citations is unanswerable"). Disable per agent by setting `enableDebaterTools: false`, `enableCriticTools: false`, or `enableChorusTools: false` in plugin options.
 

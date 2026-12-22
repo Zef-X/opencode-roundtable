@@ -71,30 +71,40 @@ function queueFor(client: SessionClient): Map<string, Promise<void>> {
   return map;
 }
 
-function waitForSettle(promise: Promise<unknown>, ms: number): Promise<boolean> {
+type WaitResult = "settled" | "timeout" | "aborted";
+
+function waitForEvent(
+  promise: Promise<unknown>,
+  ms: number,
+  signal?: AbortSignal,
+): Promise<WaitResult> {
   return new Promise((resolve) => {
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        resolve(false);
-      }
-    }, ms);
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const finish = (result: WaitResult) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+    if (signal?.aborted) {
+      finish("aborted");
+      return;
+    }
+    if (ms <= 0) {
+      finish("timeout");
+      return;
+    }
+    if (signal) {
+      onAbort = () => finish("aborted");
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    timer = setTimeout(() => finish("timeout"), ms);
     promise.then(
-      () => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          resolve(true);
-        }
-      },
-      () => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          resolve(true);
-        }
-      },
+      () => finish("settled"),
+      () => finish("settled"),
     );
   });
 }
@@ -111,6 +121,7 @@ export async function promptWithTimeout(
   });
   if (input.signal?.aborted) return aborted();
 
+  const deadline = Date.now() + ms;
   const queue = queueFor(client);
   const previous = queue.get(input.sessionId) ?? Promise.resolve();
   let releaseGate!: () => void;
@@ -119,42 +130,38 @@ export async function promptWithTimeout(
   });
   const tail = previous.then(() => gate);
   queue.set(input.sessionId, tail);
+  void tail.then(() => {
+    if (queue.get(input.sessionId) === tail) {
+      queue.delete(input.sessionId);
+    }
+  });
   let released = false;
   const releaseSlot = () => {
     if (released) return;
     released = true;
     releaseGate();
-    if (queue.get(input.sessionId) === tail) {
-      queue.delete(input.sessionId);
-    }
   };
 
   try {
-    const gotSlot = await waitForSettle(previous, Math.min(ms, 2000));
-    if (!gotSlot) {
-      try {
-        await client.abortSession(input.sessionId);
-      } catch {
-        /* best-effort */
-      }
-      throw new Error(`${what} could not start: previous prompt is still running`);
+    const slotResult = await waitForEvent(previous, deadline - Date.now(), input.signal);
+    if (slotResult === "aborted") return aborted();
+    if (slotResult === "timeout") {
+      throw new Error(`${what} timed out after ${ms}ms waiting for session slot`);
     }
+    if (input.signal?.aborted) return aborted();
 
     const inFlight = inFlightFor(client);
     const prior = inFlight.get(input.sessionId);
     if (prior) {
-      const settled = await waitForSettle(prior, Math.min(ms, 2000));
-      if (!settled) {
-        try {
-          await client.abortSession(input.sessionId);
-        } catch {
-          /* best-effort */
-        }
-        throw new Error(`${what} could not start: previous prompt is still running`);
+      const priorResult = await waitForEvent(prior, deadline - Date.now(), input.signal);
+      if (priorResult === "aborted") return aborted();
+      if (priorResult === "timeout") {
+        throw new Error(`${what} timed out after ${ms}ms waiting for previous prompt`);
       }
     }
     if (input.signal?.aborted) return aborted();
 
+    const remaining = Math.max(1, deadline - Date.now());
     const controller = new AbortController();
     const externalSignal = input.signal;
     const abortFromExternal = () => controller.abort(externalSignal?.reason);
@@ -171,12 +178,12 @@ export async function promptWithTimeout(
         timedOut = true;
         controller.abort(timeoutError);
         reject(timeoutError);
-      }, ms);
+      }, remaining);
     });
     const promptPromise = client.promptAgent({
       ...input,
       signal: controller.signal,
-      timeoutMs: ms,
+      timeoutMs: remaining,
     });
     inFlight.set(input.sessionId, promptPromise);
     const clearInFlight = () => {
@@ -197,7 +204,7 @@ export async function promptWithTimeout(
         } catch {
           /* best-effort */
         }
-        await waitForSettle(promptPromise, Math.min(ms, 2000));
+        await waitForEvent(promptPromise, Math.min(ms, 2000));
       }
       throw error;
     } finally {

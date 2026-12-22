@@ -438,6 +438,41 @@ describe("V2 session client adapter", () => {
     expect(calls.filter((c) => c.method === "interrupt")).toHaveLength(1);
   });
 
+  test("surfaces wait errors instead of treating them as idle", async () => {
+    const { ctx, calls } = ctxWith({
+      waitOverride: () => Promise.reject(new Error("wait failed")),
+    });
+    const result = await createV2SessionClient(ctx).promptAgent({
+      sessionId: "s-1",
+      agent: "roundtable-skeptic",
+      prompt: "argue",
+      timeoutMs: 100,
+    });
+    expect(result.text).toBe("");
+    expect(result.error).toEqual({ name: "Error", message: "wait failed" });
+    expect(calls.filter((c) => c.method === "interrupt")).toHaveLength(1);
+  });
+
+  test("returns a terminal failure even while background work is pending", async () => {
+    const { ctx } = ctxWith({
+      initialMessages: [{ id: "m-old-user", type: "user" }],
+      replyMessages: () => [
+        assistant("m-assistant", "partial answer"),
+        idle("m-idle", "failed", { error: { type: "provider_error", message: "boom" } }),
+      ],
+    });
+    const result = await createV2SessionClient(ctx, {
+      background: { hasPending: () => true },
+    }).promptAgent({
+      sessionId: "s-1",
+      agent: "roundtable-skeptic",
+      prompt: "argue",
+      timeoutMs: 100,
+    });
+    expect(result.text).toBe("");
+    expect(result.error).toEqual({ name: "provider_error", message: "boom" });
+  });
+
   test("maps assistant errors, idle errors, interrupted outcomes, and missing responses", async () => {
     const errorCtx = ctxWith({
       initialMessages: [{ id: "m-old-user", type: "user" }],

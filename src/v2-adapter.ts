@@ -55,30 +55,27 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function waitWithDeadline(promise: Promise<unknown>, ms: number): Promise<boolean> {
+type WaitDeadlineResult =
+  | { status: "settled" }
+  | { status: "timeout" }
+  | { status: "rejected"; error: unknown };
+
+function waitWithDeadline(
+  promise: Promise<unknown>,
+  ms: number,
+): Promise<WaitDeadlineResult> {
   return new Promise((resolve) => {
     let settled = false;
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        resolve(false);
-      }
-    }, ms);
+    const finish = (result: WaitDeadlineResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ status: "timeout" }), ms);
     promise.then(
-      () => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          resolve(true);
-        }
-      },
-      () => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          resolve(true);
-        }
-      },
+      () => finish({ status: "settled" }),
+      (error) => finish({ status: "rejected", error }),
     );
   });
 }
@@ -322,13 +319,17 @@ export function createV2SessionClient(
             deadlineHit = true;
             break;
           }
-          const idle = await waitWithDeadline(
+          const waitResult = await waitWithDeadline(
             ctx.session.wait({ sessionID: sessionId }),
             remaining,
           );
-          if (!idle) {
+          if (waitResult.status === "timeout") {
             deadlineHit = true;
             break;
+          }
+          if (waitResult.status === "rejected") {
+            await interruptSession();
+            return { text: "", error: unknownError(waitResult.error) };
           }
           const messages = await ctx.session.context({ sessionID: sessionId });
           tail = resolveTail(messages, inbox.id, anchorId);
@@ -343,7 +344,18 @@ export function createV2SessionClient(
             };
           }
           const complete = isTailComplete(tail);
-          const pending = options.background?.hasPending(sessionId) ?? false;
+          const lastIdleMessage = lastIdle(tail);
+          const lastAssistantMessage = lastAssistant(tail);
+          const terminalFailure =
+            lastIdleMessage?.outcome === "failed" ||
+            lastIdleMessage?.outcome === "interrupted" ||
+            Boolean(lastAssistantMessage?.error) ||
+            lastAssistantMessage?.finish === "error" ||
+            lastAssistantMessage?.finish === "length" ||
+            lastAssistantMessage?.finish === "content-filter";
+          const pending = terminalFailure
+            ? false
+            : (options.background?.hasPending(sessionId) ?? false);
           if (signal?.aborted) {
             if (!complete || pending) {
               await interruptSession();

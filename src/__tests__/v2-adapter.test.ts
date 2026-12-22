@@ -470,6 +470,21 @@ describe("V2 session client adapter", () => {
     expect(calls.filter((c) => c.method === "interrupt")).toHaveLength(1);
   });
 
+  test("bounds a stalled prompt RPC with timeoutMs", async () => {
+    const { ctx, calls } = ctxWith({
+      promptOverride: () => new Promise(() => {}),
+    });
+    const result = await createV2SessionClient(ctx).promptAgent({
+      sessionId: "s-1",
+      agent: "roundtable-skeptic",
+      prompt: "argue",
+      timeoutMs: 50,
+    });
+    expect(result.text).toBe("");
+    expect(result.error?.name).toBe("timeout");
+    expect(calls.filter((c) => c.method === "interrupt")).toHaveLength(1);
+  });
+
   test("surfaces wait errors instead of treating them as idle", async () => {
     const { ctx, calls } = ctxWith({
       waitOverride: () => Promise.reject(new Error("wait failed")),

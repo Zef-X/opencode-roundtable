@@ -114,22 +114,22 @@ function raceWithAbort(
   });
 }
 
-type WaitDeadlineResult =
-  | { status: "settled" }
+type WaitDeadlineResult<T> =
+  | { status: "settled"; value: T }
   | { status: "timeout" }
   | { status: "aborted" }
   | { status: "rejected"; error: unknown };
 
-function waitWithDeadline(
-  promise: Promise<unknown>,
+function waitWithDeadline<T>(
+  promise: Promise<T>,
   ms: number,
   signal?: AbortSignal,
-): Promise<WaitDeadlineResult> {
+): Promise<WaitDeadlineResult<T>> {
   return new Promise((resolve) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
-    const finish = (result: WaitDeadlineResult) => {
+    const finish = (result: WaitDeadlineResult<T>) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
@@ -137,7 +137,7 @@ function waitWithDeadline(
       resolve(result);
     };
     promise.then(
-      () => finish({ status: "settled" }),
+      (value) => finish({ status: "settled", value }),
       (error) => finish({ status: "rejected", error }),
     );
     if (signal?.aborted) {
@@ -150,6 +150,20 @@ function waitWithDeadline(
     }
     timer = setTimeout(() => finish({ status: "timeout" }), ms);
   });
+}
+
+class V2RpcAbortError extends Error {
+  constructor() {
+    super("prompt aborted");
+    this.name = "aborted";
+  }
+}
+
+class V2RpcTimeoutError extends Error {
+  constructor() {
+    super("prompt RPC timed out");
+    this.name = "timeout";
+  }
 }
 
 function isAssistant(message: SessionMessage): message is AssistantMessage {
@@ -333,6 +347,17 @@ export function createV2SessionClient(
       const deadline = Date.now() + (timeoutMs ?? 300_000);
       let abortListener: (() => void) | undefined;
       let interruptPromise: Promise<unknown> | undefined;
+      const callRpc = async <T>(promise: Promise<T>): Promise<T> => {
+        const result = await waitWithDeadline(
+          promise,
+          Math.max(1, deadline - Date.now()),
+          signal,
+        );
+        if (result.status === "settled") return result.value;
+        if (result.status === "aborted") throw new V2RpcAbortError();
+        if (result.status === "timeout") throw new V2RpcTimeoutError();
+        throw result.error;
+      };
       const interruptSession = async (): Promise<void> => {
         try {
           await waitWithDeadline(
@@ -360,7 +385,7 @@ export function createV2SessionClient(
         }
 
         if (sessionAgents.get(sessionId) !== agent) {
-          await ctx.session.switchAgent({ sessionID: sessionId, agent });
+          await callRpc(ctx.session.switchAgent({ sessionID: sessionId, agent }));
           sessionAgents.set(sessionId, agent);
         }
         if (signal?.aborted) {
@@ -368,18 +393,20 @@ export function createV2SessionClient(
           return { text: "", error: sessionError("aborted", "prompt aborted") };
         }
 
-        const before = await ctx.session.context({ sessionID: sessionId });
+        const before = await callRpc(ctx.session.context({ sessionID: sessionId }));
         if (signal?.aborted) {
           await interruptPromise;
           return { text: "", error: sessionError("aborted", "prompt aborted") };
         }
         const anchorId = before.length > 0 ? before[before.length - 1].id : null;
-        const inbox = await ctx.session.prompt({
-          sessionID: sessionId,
-          text: prompt,
-          delivery: "queue",
-        });
         promptAdmitted = true;
+        const inbox = await callRpc(
+          ctx.session.prompt({
+            sessionID: sessionId,
+            text: prompt,
+            delivery: "queue",
+          }),
+        );
         if (signal?.aborted) {
           await interruptSession();
           return { text: "", error: sessionError("aborted", "prompt aborted") };
@@ -419,7 +446,7 @@ export function createV2SessionClient(
             await interruptSession();
             return { text: "", error: unknownError(waitResult.error) };
           }
-          const messages = await ctx.session.context({ sessionID: sessionId });
+          const messages = await callRpc(ctx.session.context({ sessionID: sessionId }));
           tail = resolveTail(messages, inbox.id, anchorId);
           if (tail === null) {
             await interruptSession();

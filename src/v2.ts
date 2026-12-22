@@ -37,6 +37,24 @@ function validMaxRounds(maxRounds: number | null | undefined): boolean {
   );
 }
 
+function timeoutFallback<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (value: T | undefined) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      resolve(value);
+    };
+    promise.then(
+      (value) => finish(value),
+      () => finish(undefined),
+    );
+    timer = setTimeout(() => finish(undefined), ms);
+  });
+}
+
 export function updateBackgroundCounts(
   backgroundCounts: Map<string, number>,
   event: { sessionID: string; background: readonly { sessionID: string }[] },
@@ -129,11 +147,17 @@ export async function setup(ctx: PluginContext): Promise<void> {
     },
   };
 
-  const clientFor = async (sessionID: string): Promise<SessionClient> => {
+  const clientFor = async (
+    sessionID: string,
+    signal?: AbortSignal,
+  ): Promise<SessionClient> => {
     let directory: string = ctx.location.directory;
     try {
-      const parent = await ctx.session.get({ sessionID });
-      directory = parent.location.directory;
+      const parent = await timeoutFallback(
+        ctx.session.get({ sessionID }, signal ? { signal } : undefined),
+        1_000,
+      );
+      if (parent) directory = parent.location.directory;
     } catch {
       /* fall back to plugin location */
     }
@@ -150,7 +174,7 @@ export async function setup(ctx: PluginContext): Promise<void> {
         if (!validMaxRounds(args.maxRounds)) {
           return { content: "Invalid maxRounds: must be a positive integer or null." };
         }
-        const client = await clientFor(context.sessionID);
+        const client = await clientFor(context.sessionID, context.signal);
         const result = await handleRoundtable(
           client,
           config,
@@ -174,7 +198,7 @@ export async function setup(ctx: PluginContext): Promise<void> {
         if (!validMaxRounds(args.maxRounds)) {
           return { content: "Invalid maxRounds: must be a positive integer or null." };
         }
-        const client = await clientFor(context.sessionID);
+        const client = await clientFor(context.sessionID, context.signal);
         const result = await handleChorus(
           client,
           chorusConfig,

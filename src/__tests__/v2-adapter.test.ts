@@ -401,6 +401,38 @@ describe("V2 session client adapter", () => {
     expect(waits).toBeGreaterThan(1);
   });
 
+  test("aborts promptly while waiting for background change", async () => {
+    const controller = new AbortController();
+    const { ctx, calls } = ctxWith({
+      initialMessages: [{ id: "m-old-user", type: "user" }],
+      waitOverride: (input, controls) => {
+        controls.setMessages(input.sessionID, [
+          { id: "m-old-user", type: "user" },
+          assistant("m-assistant", "waiting", { finish: "stop" }),
+          idle("m-idle"),
+        ]);
+      },
+    });
+    const pending = createV2SessionClient(ctx, {
+      background: {
+        hasPending: () => true,
+        waitForChange: () => new Promise(() => {}),
+      },
+    }).promptAgent({
+      sessionId: "s-1",
+      agent: "roundtable-skeptic",
+      prompt: "argue",
+      signal: controller.signal,
+      timeoutMs: 1_000,
+    });
+    const started = Date.now();
+    setTimeout(() => controller.abort(), 20);
+    const result = await pending;
+    expect(result.error?.name).toBe("aborted");
+    expect(Date.now() - started).toBeLessThan(300);
+    expect(calls.filter((c) => c.method === "interrupt").length).toBeGreaterThan(0);
+  });
+
   test("returns a timeout error instead of partial text when the wait loop is exhausted", async () => {
     const { ctx, calls } = ctxWith({
       initialMessages: [{ id: "m-old-user", type: "user" }],

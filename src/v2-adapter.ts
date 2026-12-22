@@ -16,7 +16,7 @@ type IdleMessage = Extract<SessionMessage, { type: "idle" }>;
 
 export interface BackgroundTracker {
   hasPending(sessionId: string): boolean;
-  waitForChange?(sessionId: string, timeoutMs: number): Promise<void>;
+  waitForChange?(sessionId: string, timeoutMs: number, signal?: AbortSignal): Promise<void>;
   clear?(sessionId: string): void;
 }
 
@@ -52,8 +52,66 @@ function structuredError(
   );
 }
 
+const INTERRUPT_GRACE_MS = 500;
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function delayWithSignal(ms: number, signal?: AbortSignal): Promise<"elapsed" | "aborted"> {
+  return new Promise((resolve) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const finish = (result: "elapsed" | "aborted") => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+    if (signal?.aborted) {
+      finish("aborted");
+      return;
+    }
+    if (ms <= 0) {
+      finish("elapsed");
+      return;
+    }
+    if (signal) {
+      onAbort = () => finish("aborted");
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    timer = setTimeout(() => finish("elapsed"), ms);
+  });
+}
+
+function raceWithAbort(
+  promise: Promise<unknown>,
+  signal?: AbortSignal,
+): Promise<"done" | "aborted"> {
+  return new Promise((resolve) => {
+    let done = false;
+    let onAbort: (() => void) | undefined;
+    const finish = (result: "done" | "aborted") => {
+      if (done) return;
+      done = true;
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+    promise.then(
+      () => finish("done"),
+      () => finish("done"),
+    );
+    if (signal?.aborted) {
+      finish("aborted");
+      return;
+    }
+    if (signal) {
+      onAbort = () => finish("aborted");
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
 }
 
 type WaitDeadlineResult =
@@ -78,6 +136,10 @@ function waitWithDeadline(
       if (signal && onAbort) signal.removeEventListener("abort", onAbort);
       resolve(result);
     };
+    promise.then(
+      () => finish({ status: "settled" }),
+      (error) => finish({ status: "rejected", error }),
+    );
     if (signal?.aborted) {
       finish({ status: "aborted" });
       return;
@@ -87,10 +149,6 @@ function waitWithDeadline(
       signal.addEventListener("abort", onAbort, { once: true });
     }
     timer = setTimeout(() => finish({ status: "timeout" }), ms);
-    promise.then(
-      () => finish({ status: "settled" }),
-      (error) => finish({ status: "rejected", error }),
-    );
   });
 }
 
@@ -277,7 +335,10 @@ export function createV2SessionClient(
       let interruptPromise: Promise<unknown> | undefined;
       const interruptSession = async (): Promise<void> => {
         try {
-          await ctx.session.interrupt({ sessionID: sessionId, resume: false });
+          await waitWithDeadline(
+            ctx.session.interrupt({ sessionID: sessionId, resume: false }),
+            INTERRUPT_GRACE_MS,
+          );
         } catch {
           /* best-effort */
         }
@@ -329,6 +390,10 @@ export function createV2SessionClient(
         let deadlineHit = false;
         let pendingBackoff = 100;
         for (;;) {
+          if (signal?.aborted) {
+            await interruptSession();
+            return { text: "", error: sessionError("aborted", "prompt aborted") };
+          }
           const remaining = deadline - Date.now();
           if (remaining <= 0) {
             deadlineHit = true;
@@ -398,9 +463,23 @@ export function createV2SessionClient(
           if (pending) {
             const waitMs = Math.max(1, deadline - Date.now());
             if (options.background?.waitForChange) {
-              await options.background.waitForChange(sessionId, waitMs);
+              const changed = await raceWithAbort(
+                options.background.waitForChange(sessionId, waitMs, signal),
+                signal,
+              );
+              if (changed === "aborted") {
+                await interruptSession();
+                return { text: "", error: sessionError("aborted", "prompt aborted") };
+              }
             } else {
-              await delay(Math.min(pendingBackoff, waitMs));
+              const delayed = await delayWithSignal(
+                Math.min(pendingBackoff, waitMs),
+                signal,
+              );
+              if (delayed === "aborted") {
+                await interruptSession();
+                return { text: "", error: sessionError("aborted", "prompt aborted") };
+              }
               pendingBackoff = Math.min(pendingBackoff * 2, 1000);
             }
             continue;

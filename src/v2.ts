@@ -90,14 +90,16 @@ export async function setup(ctx: PluginContext): Promise<void> {
   }
   const backgroundTracker = {
     hasPending: (sessionID: string) => (backgroundCounts.get(sessionID) ?? 0) > 0,
-    waitForChange: (sessionID: string, timeoutMs: number) =>
+    waitForChange: (sessionID: string, timeoutMs: number, signal?: AbortSignal) =>
       new Promise<void>((resolve) => {
         let settled = false;
-        let timer: ReturnType<typeof setTimeout>;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let onAbort: (() => void) | undefined;
         const finish = () => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
+          if (signal && onAbort) signal.removeEventListener("abort", onAbort);
           const waiters = backgroundWaiters.get(sessionID);
           if (waiters) {
             waiters.delete(finish);
@@ -105,7 +107,15 @@ export async function setup(ctx: PluginContext): Promise<void> {
           }
           resolve();
         };
+        if (signal?.aborted) {
+          finish();
+          return;
+        }
         timer = setTimeout(finish, timeoutMs);
+        if (signal) {
+          onAbort = finish;
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
         let waiters = backgroundWaiters.get(sessionID);
         if (!waiters) {
           waiters = new Set();

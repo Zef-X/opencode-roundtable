@@ -72,6 +72,7 @@ function queueFor(client: SessionClient): Map<string, Promise<void>> {
 }
 
 const SETTLE_GRACE_MS = 250;
+const ABORT_RPC_GRACE_MS = 500;
 
 type WaitResult = "settled" | "timeout" | "aborted";
 
@@ -91,6 +92,10 @@ function waitForEvent(
       if (signal && onAbort) signal.removeEventListener("abort", onAbort);
       resolve(result);
     };
+    promise.then(
+      () => finish("settled"),
+      () => finish("settled"),
+    );
     if (signal?.aborted) {
       finish("aborted");
       return;
@@ -104,10 +109,6 @@ function waitForEvent(
       signal.addEventListener("abort", onAbort, { once: true });
     }
     timer = setTimeout(() => finish("timeout"), ms);
-    promise.then(
-      () => finish("settled"),
-      () => finish("settled"),
-    );
   });
 }
 
@@ -121,6 +122,13 @@ export async function promptWithTimeout(
     text: "",
     error: sessionError("aborted", `${what} aborted before start`),
   });
+  const abortSessionBounded = async (): Promise<void> => {
+    try {
+      await waitForEvent(client.abortSession(input.sessionId), ABORT_RPC_GRACE_MS);
+    } catch {
+      /* best-effort */
+    }
+  };
   if (input.signal?.aborted) return aborted();
 
   const deadline = Date.now() + ms;
@@ -211,11 +219,7 @@ export async function promptWithTimeout(
       if (timedOut) throw timeoutError;
       if (raced.kind === "aborted") {
         if (inFlight.get(input.sessionId) === promptPromise) {
-          try {
-            await client.abortSession(input.sessionId);
-          } catch {
-            /* best-effort */
-          }
+          await abortSessionBounded();
           await waitForEvent(promptPromise, Math.min(ms, SETTLE_GRACE_MS));
         }
         return aborted();
@@ -223,11 +227,7 @@ export async function promptWithTimeout(
       return raced.result;
     } catch (error) {
       if ((timedOut || controller.signal.aborted) && inFlight.get(input.sessionId) === promptPromise) {
-        try {
-          await client.abortSession(input.sessionId);
-        } catch {
-          /* best-effort */
-        }
+        await abortSessionBounded();
         await waitForEvent(promptPromise, Math.min(ms, SETTLE_GRACE_MS));
       }
       throw error;

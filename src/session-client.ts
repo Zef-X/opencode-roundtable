@@ -51,12 +51,22 @@ export function isContextOverflowError(error: SessionError): boolean {
 }
 
 const inFlightPrompts = new WeakMap<SessionClient, Map<string, Promise<SessionPromptResult>>>();
+const sessionQueues = new WeakMap<SessionClient, Map<string, Promise<void>>>();
 
 function inFlightFor(client: SessionClient): Map<string, Promise<SessionPromptResult>> {
   let map = inFlightPrompts.get(client);
   if (!map) {
     map = new Map();
     inFlightPrompts.set(client, map);
+  }
+  return map;
+}
+
+function queueFor(client: SessionClient): Map<string, Promise<void>> {
+  let map = sessionQueues.get(client);
+  if (!map) {
+    map = new Map();
+    sessionQueues.set(client, map);
   }
   return map;
 }
@@ -95,11 +105,33 @@ export async function promptWithTimeout(
   ms: number,
   what: string,
 ): Promise<SessionPromptResult> {
-  const inFlight = inFlightFor(client);
-  const prior = inFlight.get(input.sessionId);
-  if (prior) {
-    const settled = await waitForSettle(prior, Math.min(ms, 2000));
-    if (!settled) {
+  const aborted = (): SessionPromptResult => ({
+    text: "",
+    error: sessionError("aborted", `${what} aborted before start`),
+  });
+  if (input.signal?.aborted) return aborted();
+
+  const queue = queueFor(client);
+  const previous = queue.get(input.sessionId) ?? Promise.resolve();
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  const tail = previous.then(() => gate);
+  queue.set(input.sessionId, tail);
+  let released = false;
+  const releaseSlot = () => {
+    if (released) return;
+    released = true;
+    releaseGate();
+    if (queue.get(input.sessionId) === tail) {
+      queue.delete(input.sessionId);
+    }
+  };
+
+  try {
+    const gotSlot = await waitForSettle(previous, Math.min(ms, 2000));
+    if (!gotSlot) {
       try {
         await client.abortSession(input.sessionId);
       } catch {
@@ -107,56 +139,73 @@ export async function promptWithTimeout(
       }
       throw new Error(`${what} could not start: previous prompt is still running`);
     }
-  }
 
-  const controller = new AbortController();
-  const externalSignal = input.signal;
-  const abortFromExternal = () => controller.abort(externalSignal?.reason);
-  if (externalSignal) {
-    if (externalSignal.aborted) controller.abort(externalSignal.reason);
-    else externalSignal.addEventListener("abort", abortFromExternal, { once: true });
-  }
-
-  const timeoutError = new Error(`${what} timed out after ${ms}ms`);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let timedOut = false;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort(timeoutError);
-      reject(timeoutError);
-    }, ms);
-  });
-  const promptPromise = client.promptAgent({
-    ...input,
-    signal: controller.signal,
-    timeoutMs: ms,
-  });
-  inFlight.set(input.sessionId, promptPromise);
-  const clearInFlight = () => {
-    if (inFlight.get(input.sessionId) === promptPromise) {
-      inFlight.delete(input.sessionId);
-    }
-  };
-  void promptPromise.then(clearInFlight, clearInFlight);
-
-  try {
-    const result = await Promise.race([promptPromise, timeoutPromise]);
-    if (timedOut) throw timeoutError;
-    return result;
-  } catch (error) {
-    if ((timedOut || controller.signal.aborted) && inFlight.get(input.sessionId) === promptPromise) {
-      try {
-        await client.abortSession(input.sessionId);
-      } catch {
-        /* best-effort */
+    const inFlight = inFlightFor(client);
+    const prior = inFlight.get(input.sessionId);
+    if (prior) {
+      const settled = await waitForSettle(prior, Math.min(ms, 2000));
+      if (!settled) {
+        try {
+          await client.abortSession(input.sessionId);
+        } catch {
+          /* best-effort */
+        }
+        throw new Error(`${what} could not start: previous prompt is still running`);
       }
-      await waitForSettle(promptPromise, Math.min(ms, 2000));
     }
-    throw error;
+    if (input.signal?.aborted) return aborted();
+
+    const controller = new AbortController();
+    const externalSignal = input.signal;
+    const abortFromExternal = () => controller.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort(externalSignal.reason);
+      else externalSignal.addEventListener("abort", abortFromExternal, { once: true });
+    }
+
+    const timeoutError = new Error(`${what} timed out after ${ms}ms`);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(timeoutError);
+        reject(timeoutError);
+      }, ms);
+    });
+    const promptPromise = client.promptAgent({
+      ...input,
+      signal: controller.signal,
+      timeoutMs: ms,
+    });
+    inFlight.set(input.sessionId, promptPromise);
+    const clearInFlight = () => {
+      if (inFlight.get(input.sessionId) === promptPromise) {
+        inFlight.delete(input.sessionId);
+      }
+    };
+    void promptPromise.then(clearInFlight, clearInFlight);
+
+    try {
+      const result = await Promise.race([promptPromise, timeoutPromise]);
+      if (timedOut) throw timeoutError;
+      return result;
+    } catch (error) {
+      if ((timedOut || controller.signal.aborted) && inFlight.get(input.sessionId) === promptPromise) {
+        try {
+          await client.abortSession(input.sessionId);
+        } catch {
+          /* best-effort */
+        }
+        await waitForSettle(promptPromise, Math.min(ms, 2000));
+      }
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener("abort", abortFromExternal);
+    }
   } finally {
-    if (timer) clearTimeout(timer);
-    if (externalSignal) externalSignal.removeEventListener("abort", abortFromExternal);
+    releaseSlot();
   }
 }
 

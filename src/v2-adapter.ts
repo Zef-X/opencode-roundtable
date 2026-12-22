@@ -55,6 +55,34 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function waitWithDeadline(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(false);
+      }
+    }, ms);
+    promise.then(
+      () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(true);
+        }
+      },
+      () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(true);
+        }
+      },
+    );
+  });
+}
+
 function isAssistant(message: SessionMessage): message is AssistantMessage {
   return message.type === "assistant";
 }
@@ -287,8 +315,21 @@ export function createV2SessionClient(
 
         let tail: SessionMessage[] | null = null;
         let completed = false;
+        let deadlineHit = false;
         for (;;) {
-          await ctx.session.wait({ sessionID: sessionId });
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            deadlineHit = true;
+            break;
+          }
+          const idle = await waitWithDeadline(
+            ctx.session.wait({ sessionID: sessionId }),
+            remaining,
+          );
+          if (!idle) {
+            deadlineHit = true;
+            break;
+          }
           const messages = await ctx.session.context({ sessionID: sessionId });
           tail = resolveTail(messages, inbox.id, anchorId);
           if (tail === null) {
@@ -315,24 +356,27 @@ export function createV2SessionClient(
             completed = true;
             break;
           }
-          if (Date.now() >= deadline) break;
+          if (Date.now() >= deadline) {
+            deadlineHit = true;
+            break;
+          }
           await delay(pending ? 100 : 50);
         }
 
         if (!completed) {
           await interruptSession();
-          if (tail === null || tail.length === 0) {
+          if (deadlineHit || tail === null || tail.length > 0) {
             return {
               text: "",
-              error: sessionError("no_response", "session returned no assistant message"),
+              error: sessionError(
+                "timeout",
+                "prompt did not complete before wait loop exhausted",
+              ),
             };
           }
           return {
             text: "",
-            error: sessionError(
-              "timeout",
-              "prompt did not complete before wait loop exhausted",
-            ),
+            error: sessionError("no_response", "session returned no assistant message"),
           };
         }
         if (tail === null) {

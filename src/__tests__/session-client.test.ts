@@ -110,6 +110,7 @@ describe("session client helpers", () => {
     await Promise.all([
       promptWithTimeout(client, input, 1_000, "first"),
       promptWithTimeout(client, input, 1_000, "second"),
+      promptWithTimeout(client, input, 1_000, "third"),
     ]);
     expect(maxActive).toBe(1);
   });

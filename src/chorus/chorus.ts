@@ -504,7 +504,12 @@ export async function runChorus(
             config.perAgentTimeout,
             "curator harvest",
           );
-          if (res.error?.name === "aborted") {
+          if (
+            abortSignal?.aborted ||
+            (res.error &&
+              (res.error.name === "aborted" ||
+                isAbortError(formatSessionError(res.error), res.error.name)))
+          ) {
             harvestAborted = true;
           } else if (!res.error) {
             harvestText = res.text;

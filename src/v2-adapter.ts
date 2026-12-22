@@ -313,6 +313,21 @@ export function createV2SessionClient(
 ): SessionClient {
   const directory = options.directory ?? ctx.location.directory;
   const sessionAgents = new Map<string, string>();
+  const interruptSessionBounded = async (sessionId: string): Promise<void> => {
+    const controller = new AbortController();
+    try {
+      const result = await waitWithDeadline(
+        ctx.session.interrupt(
+          { sessionID: sessionId, resume: false },
+          { signal: controller.signal },
+        ),
+        INTERRUPT_GRACE_MS,
+      );
+      if (result.status === "timeout") controller.abort();
+    } catch {
+      controller.abort();
+    }
+  };
 
   return {
     async createSession(agent) {
@@ -334,7 +349,7 @@ export function createV2SessionClient(
     },
 
     async abortSession(sessionId) {
-      await ctx.session.interrupt({ sessionID: sessionId, resume: false });
+      await interruptSessionBounded(sessionId);
     },
 
     async promptAgent({
@@ -366,21 +381,8 @@ export function createV2SessionClient(
         if (signal?.aborted) throw new V2RpcAbortError();
         throw result.error;
       };
-      const interruptSession = async (): Promise<void> => {
-        const controller = new AbortController();
-        try {
-          const result = await waitWithDeadline(
-            ctx.session.interrupt(
-              { sessionID: sessionId, resume: false },
-              { signal: controller.signal },
-            ),
-            INTERRUPT_GRACE_MS,
-          );
-          if (result.status === "timeout") controller.abort();
-        } catch {
-          controller.abort();
-        }
-      };
+      const interruptSession = (): Promise<void> =>
+        interruptSessionBounded(sessionId);
       const abortNow = () => {
         interruptPromise = interruptSession();
       };

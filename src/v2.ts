@@ -37,20 +37,34 @@ function validMaxRounds(maxRounds: number | null | undefined): boolean {
   );
 }
 
-function timeoutFallback<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+function timeoutFallback<T>(
+  promise: Promise<T>,
+  ms: number,
+  signal?: AbortSignal,
+): Promise<T | undefined> {
   return new Promise((resolve) => {
     let done = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
     const finish = (value: T | undefined) => {
       if (done) return;
       done = true;
       if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
       resolve(value);
     };
     promise.then(
       (value) => finish(value),
       () => finish(undefined),
     );
+    if (signal?.aborted) {
+      finish(undefined);
+      return;
+    }
+    if (signal) {
+      onAbort = () => finish(undefined);
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
     timer = setTimeout(() => finish(undefined), ms);
   });
 }
@@ -157,6 +171,7 @@ export async function setup(ctx: PluginContext): Promise<void> {
         const parent = await timeoutFallback(
           ctx.session.get({ sessionID }, signal ? { signal } : undefined),
           1_000,
+          signal,
         );
         if (parent) directory = parent.location.directory;
       } catch {

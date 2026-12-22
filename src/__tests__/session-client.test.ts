@@ -120,6 +120,28 @@ describe("session client helpers", () => {
     expect(result.error?.name).toBe("aborted");
   });
 
+  test("returns aborted promptly when an active prompt ignores abort", async () => {
+    const { client, aborted } = clientWithPrompt(() => new Promise(() => {}));
+    const controller = new AbortController();
+    const pending = promptWithTimeout(
+      client,
+      {
+        sessionId: "s-1",
+        agent: "a",
+        prompt: "p",
+        signal: controller.signal,
+      },
+      1_000,
+      "slow",
+    );
+    const started = Date.now();
+    setTimeout(() => controller.abort(), 10);
+    const result = await pending;
+    expect(result.error?.name).toBe("aborted");
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(aborted).toEqual(["s-1"]);
+  });
+
   test("serializes prompts for the same session", async () => {
     let active = 0;
     let maxActive = 0;

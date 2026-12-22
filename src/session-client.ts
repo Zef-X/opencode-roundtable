@@ -71,6 +71,8 @@ function queueFor(client: SessionClient): Map<string, Promise<void>> {
   return map;
 }
 
+const SETTLE_GRACE_MS = 250;
+
 type WaitResult = "settled" | "timeout" | "aborted";
 
 function waitForEvent(
@@ -164,9 +166,16 @@ export async function promptWithTimeout(
     const remaining = Math.max(1, deadline - Date.now());
     const controller = new AbortController();
     const externalSignal = input.signal;
-    const abortFromExternal = () => controller.abort(externalSignal?.reason);
+    let resolveAbort!: () => void;
+    const abortPromise = new Promise<{ kind: "aborted" }>((resolve) => {
+      resolveAbort = () => resolve({ kind: "aborted" });
+    });
+    const abortFromExternal = () => {
+      controller.abort(externalSignal?.reason);
+      resolveAbort();
+    };
     if (externalSignal) {
-      if (externalSignal.aborted) controller.abort(externalSignal.reason);
+      if (externalSignal.aborted) abortFromExternal();
       else externalSignal.addEventListener("abort", abortFromExternal, { once: true });
     }
 
@@ -194,9 +203,24 @@ export async function promptWithTimeout(
     void promptPromise.then(clearInFlight, clearInFlight);
 
     try {
-      const result = await Promise.race([promptPromise, timeoutPromise]);
+      const raced = await Promise.race([
+        promptPromise.then((result) => ({ kind: "result" as const, result })),
+        abortPromise,
+        timeoutPromise,
+      ]);
       if (timedOut) throw timeoutError;
-      return result;
+      if (raced.kind === "aborted") {
+        if (inFlight.get(input.sessionId) === promptPromise) {
+          try {
+            await client.abortSession(input.sessionId);
+          } catch {
+            /* best-effort */
+          }
+          await waitForEvent(promptPromise, Math.min(ms, SETTLE_GRACE_MS));
+        }
+        return aborted();
+      }
+      return raced.result;
     } catch (error) {
       if ((timedOut || controller.signal.aborted) && inFlight.get(input.sessionId) === promptPromise) {
         try {
@@ -204,7 +228,7 @@ export async function promptWithTimeout(
         } catch {
           /* best-effort */
         }
-        await waitForEvent(promptPromise, Math.min(ms, 2000));
+        await waitForEvent(promptPromise, Math.min(ms, SETTLE_GRACE_MS));
       }
       throw error;
     } finally {

@@ -142,6 +142,25 @@ describe("session client helpers", () => {
     expect(aborted).toEqual(["s-1"]);
   });
 
+  test("handles promptAgent throwing synchronously", async () => {
+    const client: SessionClient = {
+      createSession: async () => "s-1",
+      deleteSession: async () => {},
+      abortSession: async () => {},
+      promptAgent: () => {
+        throw new Error("sync boom");
+      },
+    };
+    await expect(
+      promptWithTimeout(
+        client,
+        { sessionId: "s-1", agent: "a", prompt: "p" },
+        1_000,
+        "sync",
+      ),
+    ).rejects.toThrow("sync boom");
+  });
+
   test("serializes prompts for the same session", async () => {
     let active = 0;
     let maxActive = 0;

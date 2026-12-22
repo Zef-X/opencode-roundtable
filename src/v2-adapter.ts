@@ -345,6 +345,7 @@ export function createV2SessionClient(
       timeoutMs,
     }: SessionPromptInput): Promise<SessionPromptResult> {
       const deadline = Date.now() + (timeoutMs ?? 300_000);
+      const rpcController = new AbortController();
       let abortListener: (() => void) | undefined;
       let interruptPromise: Promise<unknown> | undefined;
       const callRpc = async <T>(promise: Promise<T>): Promise<T> => {
@@ -354,18 +355,30 @@ export function createV2SessionClient(
           signal,
         );
         if (result.status === "settled") return result.value;
-        if (result.status === "aborted") throw new V2RpcAbortError();
-        if (result.status === "timeout") throw new V2RpcTimeoutError();
+        if (result.status === "aborted") {
+          rpcController.abort();
+          throw new V2RpcAbortError();
+        }
+        if (result.status === "timeout") {
+          rpcController.abort();
+          throw new V2RpcTimeoutError();
+        }
+        if (signal?.aborted) throw new V2RpcAbortError();
         throw result.error;
       };
       const interruptSession = async (): Promise<void> => {
+        const controller = new AbortController();
         try {
-          await waitWithDeadline(
-            ctx.session.interrupt({ sessionID: sessionId, resume: false }),
+          const result = await waitWithDeadline(
+            ctx.session.interrupt(
+              { sessionID: sessionId, resume: false },
+              { signal: controller.signal },
+            ),
             INTERRUPT_GRACE_MS,
           );
+          if (result.status === "timeout") controller.abort();
         } catch {
-          /* best-effort */
+          controller.abort();
         }
       };
       const abortNow = () => {
@@ -380,12 +393,20 @@ export function createV2SessionClient(
           };
         }
         if (signal) {
-          abortListener = abortNow;
+          abortListener = () => {
+            abortNow();
+            rpcController.abort(signal.reason);
+          };
           signal.addEventListener("abort", abortListener, { once: true });
         }
 
         if (sessionAgents.get(sessionId) !== agent) {
-          await callRpc(ctx.session.switchAgent({ sessionID: sessionId, agent }));
+          await callRpc(
+            ctx.session.switchAgent(
+              { sessionID: sessionId, agent },
+              { signal: rpcController.signal },
+            ),
+          );
           sessionAgents.set(sessionId, agent);
         }
         if (signal?.aborted) {
@@ -393,7 +414,12 @@ export function createV2SessionClient(
           return { text: "", error: sessionError("aborted", "prompt aborted") };
         }
 
-        const before = await callRpc(ctx.session.context({ sessionID: sessionId }));
+        const before = await callRpc(
+          ctx.session.context(
+            { sessionID: sessionId },
+            { signal: rpcController.signal },
+          ),
+        );
         if (signal?.aborted) {
           await interruptPromise;
           return { text: "", error: sessionError("aborted", "prompt aborted") };
@@ -401,11 +427,14 @@ export function createV2SessionClient(
         const anchorId = before.length > 0 ? before[before.length - 1].id : null;
         promptAdmitted = true;
         const inbox = await callRpc(
-          ctx.session.prompt({
-            sessionID: sessionId,
-            text: prompt,
-            delivery: "queue",
-          }),
+          ctx.session.prompt(
+            {
+              sessionID: sessionId,
+              text: prompt,
+              delivery: "queue",
+            },
+            { signal: rpcController.signal },
+          ),
         );
         if (signal?.aborted) {
           await interruptSession();
@@ -429,24 +458,32 @@ export function createV2SessionClient(
           const waitResult = await waitWithDeadline(
             ctx.session.wait(
               { sessionID: sessionId },
-              signal ? { signal } : undefined,
+              { signal: rpcController.signal },
             ),
             remaining,
             signal,
           );
           if (waitResult.status === "aborted") {
+            rpcController.abort();
             await interruptSession();
             return { text: "", error: sessionError("aborted", "prompt aborted") };
           }
           if (waitResult.status === "timeout") {
+            rpcController.abort();
             deadlineHit = true;
             break;
           }
           if (waitResult.status === "rejected") {
+            rpcController.abort();
             await interruptSession();
             return { text: "", error: unknownError(waitResult.error) };
           }
-          const messages = await callRpc(ctx.session.context({ sessionID: sessionId }));
+          const messages = await callRpc(
+            ctx.session.context(
+              { sessionID: sessionId },
+              { signal: rpcController.signal },
+            ),
+          );
           tail = resolveTail(messages, inbox.id, anchorId);
           if (tail === null) {
             await interruptSession();

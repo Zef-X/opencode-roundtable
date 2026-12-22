@@ -120,7 +120,7 @@ export async function promptWithTimeout(
 ): Promise<SessionPromptResult> {
   const aborted = (): SessionPromptResult => ({
     text: "",
-    error: sessionError("aborted", `${what} aborted before start`),
+    error: sessionError("aborted", `${what} aborted`),
   });
   const abortSessionBounded = async (): Promise<void> => {
     try {
@@ -197,11 +197,16 @@ export async function promptWithTimeout(
         reject(timeoutError);
       }, remaining);
     });
-    const promptPromise = client.promptAgent({
-      ...input,
-      signal: controller.signal,
-      timeoutMs: remaining,
-    });
+    let promptPromise: Promise<SessionPromptResult>;
+    try {
+      promptPromise = client.promptAgent({
+        ...input,
+        signal: controller.signal,
+        timeoutMs: remaining,
+      });
+    } catch (error) {
+      promptPromise = Promise.reject(error);
+    }
     inFlight.set(input.sessionId, promptPromise);
     const clearInFlight = () => {
       if (inFlight.get(input.sessionId) === promptPromise) {

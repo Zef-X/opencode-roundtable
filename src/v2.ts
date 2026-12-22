@@ -73,17 +73,49 @@ export async function setup(ctx: PluginContext): Promise<void> {
   });
 
   const backgroundCounts = new Map<string, number>();
+  const backgroundWaiters = new Map<string, Set<() => void>>();
+  const notifyBackgroundChange = (sessionID: string) => {
+    const waiters = backgroundWaiters.get(sessionID);
+    if (!waiters) return;
+    backgroundWaiters.delete(sessionID);
+    for (const notify of [...waiters]) notify();
+  };
   try {
     await ctx.session.hook("experimental.idle", (event) => {
       updateBackgroundCounts(backgroundCounts, event);
+      notifyBackgroundChange(event.sessionID);
     });
   } catch {
     /* hook unavailable */
   }
   const backgroundTracker = {
     hasPending: (sessionID: string) => (backgroundCounts.get(sessionID) ?? 0) > 0,
+    waitForChange: (sessionID: string, timeoutMs: number) =>
+      new Promise<void>((resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout>;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const waiters = backgroundWaiters.get(sessionID);
+          if (waiters) {
+            waiters.delete(finish);
+            if (waiters.size === 0) backgroundWaiters.delete(sessionID);
+          }
+          resolve();
+        };
+        timer = setTimeout(finish, timeoutMs);
+        let waiters = backgroundWaiters.get(sessionID);
+        if (!waiters) {
+          waiters = new Set();
+          backgroundWaiters.set(sessionID, waiters);
+        }
+        waiters.add(finish);
+      }),
     clear: (sessionID: string) => {
       backgroundCounts.delete(sessionID);
+      notifyBackgroundChange(sessionID);
     },
   };
 

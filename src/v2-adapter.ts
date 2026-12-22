@@ -16,6 +16,7 @@ type IdleMessage = Extract<SessionMessage, { type: "idle" }>;
 
 export interface BackgroundTracker {
   hasPending(sessionId: string): boolean;
+  waitForChange?(sessionId: string, timeoutMs: number): Promise<void>;
   clear?(sessionId: string): void;
 }
 
@@ -58,21 +59,34 @@ function delay(ms: number): Promise<void> {
 type WaitDeadlineResult =
   | { status: "settled" }
   | { status: "timeout" }
+  | { status: "aborted" }
   | { status: "rejected"; error: unknown };
 
 function waitWithDeadline(
   promise: Promise<unknown>,
   ms: number,
+  signal?: AbortSignal,
 ): Promise<WaitDeadlineResult> {
   return new Promise((resolve) => {
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
     const finish = (result: WaitDeadlineResult) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
       resolve(result);
     };
-    const timer = setTimeout(() => finish({ status: "timeout" }), ms);
+    if (signal?.aborted) {
+      finish({ status: "aborted" });
+      return;
+    }
+    if (signal) {
+      onAbort = () => finish({ status: "aborted" });
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    timer = setTimeout(() => finish({ status: "timeout" }), ms);
     promise.then(
       () => finish({ status: "settled" }),
       (error) => finish({ status: "rejected", error }),
@@ -313,6 +327,7 @@ export function createV2SessionClient(
         let tail: SessionMessage[] | null = null;
         let completed = false;
         let deadlineHit = false;
+        let pendingBackoff = 100;
         for (;;) {
           const remaining = deadline - Date.now();
           if (remaining <= 0) {
@@ -320,9 +335,17 @@ export function createV2SessionClient(
             break;
           }
           const waitResult = await waitWithDeadline(
-            ctx.session.wait({ sessionID: sessionId }),
+            ctx.session.wait(
+              { sessionID: sessionId },
+              signal ? { signal } : undefined,
+            ),
             remaining,
+            signal,
           );
+          if (waitResult.status === "aborted") {
+            await interruptSession();
+            return { text: "", error: sessionError("aborted", "prompt aborted") };
+          }
           if (waitResult.status === "timeout") {
             deadlineHit = true;
             break;
@@ -372,7 +395,18 @@ export function createV2SessionClient(
             deadlineHit = true;
             break;
           }
-          await delay(pending ? 100 : 50);
+          if (pending) {
+            const waitMs = Math.max(1, deadline - Date.now());
+            if (options.background?.waitForChange) {
+              await options.background.waitForChange(sessionId, waitMs);
+            } else {
+              await delay(Math.min(pendingBackoff, waitMs));
+              pendingBackoff = Math.min(pendingBackoff * 2, 1000);
+            }
+            continue;
+          }
+          pendingBackoff = 100;
+          await delay(50);
         }
 
         if (!completed) {
@@ -401,7 +435,11 @@ export function createV2SessionClient(
             ),
           };
         }
-        return resultFromTail(tail);
+        const result = resultFromTail(tail);
+        if (result.error === null) {
+          options.background?.clear?.(sessionId);
+        }
+        return result;
       } catch (e) {
         if (promptAdmitted) await interruptSession();
         return { text: "", error: unknownError(e) };
@@ -409,7 +447,6 @@ export function createV2SessionClient(
         if (signal && abortListener) {
           signal.removeEventListener("abort", abortListener);
         }
-        options.background?.clear?.(sessionId);
       }
     },
   };

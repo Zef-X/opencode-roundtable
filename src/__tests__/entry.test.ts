@@ -251,6 +251,24 @@ describe("dual plugin entry", () => {
     expect(calls.filter((c) => c.method === "remove")).toHaveLength(8);
   });
 
+  test("V2 tools short-circuit when invoked with an already aborted signal", async () => {
+    const { ctx, tools, calls } = makeV2Ctx();
+    await plugin.setup(ctx as any);
+    const controller = new AbortController();
+    controller.abort();
+    const roundtableResult = await tools.get("roundtable").execute(
+      { query: "Should we ship?" },
+      { signal: controller.signal, sessionID: "parent-session" },
+    );
+    expect(roundtableResult.content).toContain("Debate Aborted");
+    const chorusResult = await tools.get("chorus").execute(
+      { query: "Brainstorm features" },
+      { signal: controller.signal, sessionID: "parent-session" },
+    );
+    expect(chorusResult.content).toContain("Brainstorm Aborted");
+    expect(calls.filter((c) => c.method === "create")).toEqual([]);
+  });
+
   test("V2 setup disables research tools and preserves existing agent config", async () => {
     const existing = {
       "roundtable-skeptic": {

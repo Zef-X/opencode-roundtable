@@ -152,14 +152,16 @@ export async function setup(ctx: PluginContext): Promise<void> {
     signal?: AbortSignal,
   ): Promise<SessionClient> => {
     let directory: string = ctx.location.directory;
-    try {
-      const parent = await timeoutFallback(
-        ctx.session.get({ sessionID }, signal ? { signal } : undefined),
-        1_000,
-      );
-      if (parent) directory = parent.location.directory;
-    } catch {
-      /* fall back to plugin location */
+    if (!signal?.aborted) {
+      try {
+        const parent = await timeoutFallback(
+          ctx.session.get({ sessionID }, signal ? { signal } : undefined),
+          1_000,
+        );
+        if (parent) directory = parent.location.directory;
+      } catch {
+        /* fall back to plugin location */
+      }
     }
     return createV2SessionClient(ctx, { directory, background: backgroundTracker });
   };
@@ -174,7 +176,13 @@ export async function setup(ctx: PluginContext): Promise<void> {
         if (!validMaxRounds(args.maxRounds)) {
           return { content: "Invalid maxRounds: must be a positive integer or null." };
         }
+        if (context.signal.aborted) {
+          return { content: "## Debate Aborted\n\nThe debate was aborted before it started." };
+        }
         const client = await clientFor(context.sessionID, context.signal);
+        if (context.signal.aborted) {
+          return { content: "## Debate Aborted\n\nThe debate was aborted before it started." };
+        }
         const result = await handleRoundtable(
           client,
           config,
@@ -198,7 +206,13 @@ export async function setup(ctx: PluginContext): Promise<void> {
         if (!validMaxRounds(args.maxRounds)) {
           return { content: "Invalid maxRounds: must be a positive integer or null." };
         }
+        if (context.signal.aborted) {
+          return { content: "## Brainstorm Aborted\n\nThe brainstorming session was aborted before it started." };
+        }
         const client = await clientFor(context.sessionID, context.signal);
+        if (context.signal.aborted) {
+          return { content: "## Brainstorm Aborted\n\nThe brainstorming session was aborted before it started." };
+        }
         const result = await handleChorus(
           client,
           chorusConfig,

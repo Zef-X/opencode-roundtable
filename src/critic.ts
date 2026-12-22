@@ -7,7 +7,6 @@ import type { RoundtableConfig, DebaterResponse, CriticOutput } from "./types.js
 import {
   deleteSessionSafely,
   formatSessionError,
-  isAbortError,
   promptWithTimeout,
   type SessionClient,
 } from "./session-client.js";
@@ -259,11 +258,7 @@ export async function synthesize(
       if (promptResult.error) {
         if (
           abortSignal?.aborted ||
-          promptResult.error.name === "aborted" ||
-          isAbortError(
-            formatSessionError(promptResult.error),
-            promptResult.error.name,
-          )
+          /abort|cancel|interrupt/i.test(promptResult.error.name)
         ) {
           return `## Debate Aborted\n\nThe debate was aborted by the user after ${ctx.roundsRun} round(s). All debate sessions were cleaned up.`;
         }
@@ -277,7 +272,10 @@ export async function synthesize(
       }
     }
   } catch (e) {
-    if (abortSignal?.aborted) {
+    if (
+      abortSignal?.aborted ||
+      (e instanceof Error && /abort|cancel|interrupt/i.test(e.name))
+    ) {
       return `## Debate Aborted\n\nThe debate was aborted by the user after ${ctx.roundsRun} round(s). All debate sessions were cleaned up.`;
     }
     return `## Council Decision\n\nCritic synthesis failed: ${e instanceof Error ? e.message : String(e)}.\n\n${ctx.fullTranscript}`;

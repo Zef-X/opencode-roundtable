@@ -386,6 +386,17 @@ export function createV2SessionClient(
       const abortNow = () => {
         interruptPromise = interruptSession();
       };
+      const settleInterrupt = async (): Promise<void> => {
+        if (!interruptPromise) return;
+        const pending = interruptPromise;
+        interruptPromise = undefined;
+        await pending;
+      };
+      const interruptNow = async (): Promise<void> => {
+        await settleInterrupt();
+        interruptPromise = interruptSession();
+        await settleInterrupt();
+      };
       let promptAdmitted = false;
       try {
         if (signal?.aborted) {
@@ -412,7 +423,7 @@ export function createV2SessionClient(
           sessionAgents.set(sessionId, agent);
         }
         if (signal?.aborted) {
-          await interruptPromise;
+          await settleInterrupt();
           return { text: "", error: sessionError("aborted", "prompt aborted") };
         }
 
@@ -423,7 +434,7 @@ export function createV2SessionClient(
           ),
         );
         if (signal?.aborted) {
-          await interruptPromise;
+          await settleInterrupt();
           return { text: "", error: sessionError("aborted", "prompt aborted") };
         }
         const anchorId = before.length > 0 ? before[before.length - 1].id : null;
@@ -439,7 +450,7 @@ export function createV2SessionClient(
           ),
         );
         if (signal?.aborted) {
-          await interruptSession();
+          await interruptNow();
           return { text: "", error: sessionError("aborted", "prompt aborted") };
         }
 
@@ -449,7 +460,7 @@ export function createV2SessionClient(
         let pendingBackoff = 100;
         for (;;) {
           if (signal?.aborted) {
-            await interruptSession();
+            await settleInterrupt();
             return { text: "", error: sessionError("aborted", "prompt aborted") };
           }
           const remaining = deadline - Date.now();
@@ -467,7 +478,7 @@ export function createV2SessionClient(
           );
           if (waitResult.status === "aborted") {
             rpcController.abort();
-            await interruptSession();
+            await settleInterrupt();
             return { text: "", error: sessionError("aborted", "prompt aborted") };
           }
           if (waitResult.status === "timeout") {
@@ -477,7 +488,7 @@ export function createV2SessionClient(
           }
           if (waitResult.status === "rejected") {
             rpcController.abort();
-            await interruptSession();
+            await interruptNow();
             return { text: "", error: unknownError(waitResult.error) };
           }
           const messages = await callRpc(
@@ -488,7 +499,7 @@ export function createV2SessionClient(
           );
           tail = resolveTail(messages, inbox.id, anchorId);
           if (tail === null) {
-            await interruptSession();
+            await interruptNow();
             return {
               text: "",
               error: sessionError(
@@ -512,7 +523,7 @@ export function createV2SessionClient(
             : (options.background?.hasPending(sessionId) ?? false);
           if (signal?.aborted) {
             if (!complete || pending) {
-              await interruptSession();
+              await settleInterrupt();
               return { text: "", error: sessionError("aborted", "prompt aborted") };
             }
             completed = true;
@@ -534,7 +545,7 @@ export function createV2SessionClient(
                 signal,
               );
               if (changed === "aborted") {
-                await interruptSession();
+                await settleInterrupt();
                 return { text: "", error: sessionError("aborted", "prompt aborted") };
               }
             } else {
@@ -543,7 +554,7 @@ export function createV2SessionClient(
                 signal,
               );
               if (delayed === "aborted") {
-                await interruptSession();
+                await settleInterrupt();
                 return { text: "", error: sessionError("aborted", "prompt aborted") };
               }
               pendingBackoff = Math.min(pendingBackoff * 2, 1000);
@@ -555,7 +566,7 @@ export function createV2SessionClient(
         }
 
         if (!completed) {
-          await interruptSession();
+          await interruptNow();
           if (deadlineHit || tail === null || tail.length > 0) {
             return {
               text: "",
@@ -571,7 +582,7 @@ export function createV2SessionClient(
           };
         }
         if (tail === null) {
-          await interruptSession();
+          await interruptNow();
           return {
             text: "",
             error: sessionError(
@@ -586,12 +597,14 @@ export function createV2SessionClient(
         }
         return result;
       } catch (e) {
-        if (promptAdmitted) await interruptSession();
+        if (promptAdmitted) await interruptNow();
+        else await settleInterrupt();
         return { text: "", error: unknownError(e) };
       } finally {
         if (signal && abortListener) {
           signal.removeEventListener("abort", abortListener);
         }
+        await settleInterrupt();
       }
     },
   };

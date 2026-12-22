@@ -506,16 +506,17 @@ export async function runChorus(
           );
           if (
             abortSignal?.aborted ||
-            (res.error &&
-              (res.error.name === "aborted" ||
-                isAbortError(formatSessionError(res.error), res.error.name)))
+            (res.error && /abort|cancel|interrupt/i.test(res.error.name))
           ) {
             harvestAborted = true;
           } else if (!res.error) {
             harvestText = res.text;
           }
         } catch (e) {
-          if (abortSignal?.aborted || (e instanceof Error && /abort/i.test(e.message))) {
+          if (
+            abortSignal?.aborted ||
+            (e instanceof Error && /abort|cancel|interrupt/i.test(e.name))
+          ) {
             harvestAborted = true;
           }
         }

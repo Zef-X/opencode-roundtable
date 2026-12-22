@@ -38,34 +38,43 @@ function validMaxRounds(maxRounds: number | null | undefined): boolean {
 }
 
 function timeoutFallback<T>(
-  promise: Promise<T>,
+  start: (signal: AbortSignal) => Promise<T>,
   ms: number,
   signal?: AbortSignal,
 ): Promise<T | undefined> {
+  const controller = new AbortController();
   return new Promise((resolve) => {
     let done = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
-    const finish = (value: T | undefined) => {
+    const finish = (value: T | undefined, cancel = false) => {
       if (done) return;
       done = true;
       if (timer) clearTimeout(timer);
       if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      if (cancel) controller.abort();
       resolve(value);
     };
+    let promise: Promise<T>;
+    try {
+      promise = start(controller.signal);
+    } catch {
+      finish(undefined);
+      return;
+    }
     promise.then(
       (value) => finish(value),
       () => finish(undefined),
     );
     if (signal?.aborted) {
-      finish(undefined);
+      finish(undefined, true);
       return;
     }
     if (signal) {
-      onAbort = () => finish(undefined);
+      onAbort = () => finish(undefined, true);
       signal.addEventListener("abort", onAbort, { once: true });
     }
-    timer = setTimeout(() => finish(undefined), ms);
+    timer = setTimeout(() => finish(undefined, true), ms);
   });
 }
 
@@ -169,7 +178,8 @@ export async function setup(ctx: PluginContext): Promise<void> {
     if (!signal?.aborted) {
       try {
         const parent = await timeoutFallback(
-          ctx.session.get({ sessionID }, signal ? { signal } : undefined),
+          (requestSignal) =>
+            ctx.session.get({ sessionID }, { signal: requestSignal }),
           1_000,
           signal,
         );

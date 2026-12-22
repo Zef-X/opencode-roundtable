@@ -276,6 +276,9 @@ async function runDebateWithPool(
     debaterModels,
     criticModel,
   }, sessionPool["critic"], abortSignal);
+  if (state.status !== "aborted" && synthesis.startsWith("## Debate Aborted")) {
+    state.status = "aborted";
+  }
 
   return { state, synthesis, elapsedMs: Date.now() - state.startTime };
 }

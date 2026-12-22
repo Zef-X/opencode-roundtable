@@ -490,6 +490,7 @@ export async function runChorus(
 
       const curatorSession = sessionPool[CHORUS_CURATOR.name];
       let harvestText: string | null = null;
+      let harvestAborted = abortSignal?.aborted ?? false;
       if (curatorSession) {
         try {
           const res = await promptWithTimeout(
@@ -503,37 +504,48 @@ export async function runChorus(
             config.perAgentTimeout,
             "curator harvest",
           );
-          if (!res.error) {
+          if (res.error?.name === "aborted") {
+            harvestAborted = true;
+          } else if (!res.error) {
             harvestText = res.text;
           }
-        } catch { /* fall through */ }
+        } catch (e) {
+          if (abortSignal?.aborted || (e instanceof Error && /abort/i.test(e.message))) {
+            harvestAborted = true;
+          }
+        }
       }
 
-      if (!harvestText || !harvestText.trim()) {
-        // Fallback: build a compact harvest from what we have
-        const lines = session.rounds.flatMap((r) =>
-          r.responses
-            .filter((resp) => !resp.error)
-            .map((resp) => `- **${resp.label} (Round ${r.round}):** ${resp.text.slice(0, 300)}${resp.text.length > 300 ? "…" : ""}`),
-        );
-        harvestText = [
-          `## Idea Harvest`,
-          ``,
-          `**Topic:** ${query}`,
-          ``,
-          `### Raw contributions${session.rounds.some((r) => r.curation?.heuristicFallback) ? " (curator model unavailable — uncurated)" : ""}`,
-          ...lines,
-        ].join("\n");
-      }
+      if (harvestAborted) {
+        session.status = "aborted";
+        harvest = `## Brainstorm Aborted\n\nThe session was aborted by the user after ${session.round} round(s). All sessions were cleaned up.`;
+      } else {
+        if (!harvestText || !harvestText.trim()) {
+          // Fallback: build a compact harvest from what we have
+          const lines = session.rounds.flatMap((r) =>
+            r.responses
+              .filter((resp) => !resp.error)
+              .map((resp) => `- **${resp.label} (Round ${r.round}):** ${resp.text.slice(0, 300)}${resp.text.length > 300 ? "…" : ""}`),
+          );
+          harvestText = [
+            `## Idea Harvest`,
+            ``,
+            `**Topic:** ${query}`,
+            ``,
+            `### Raw contributions${session.rounds.some((r) => r.curation?.heuristicFallback) ? " (curator model unavailable — uncurated)" : ""}`,
+            ...lines,
+          ].join("\n");
+        }
 
-      const models: Record<string, string> = {};
-      for (const role of [...CHORUS_ROLES, CHORUS_CURATOR]) {
-        models[role.label] = config.curatorModel && role === CHORUS_CURATOR
-          ? config.curatorModel
-          : (config.debaterModel ?? "(session default)");
-      }
+        const models: Record<string, string> = {};
+        for (const role of [...CHORUS_ROLES, CHORUS_CURATOR]) {
+          models[role.label] = config.curatorModel && role === CHORUS_CURATOR
+            ? config.curatorModel
+            : (config.debaterModel ?? "(session default)");
+        }
 
-      harvest = `${harvestText}\n\n---\n*Brainstorm ran ${session.round} round(s) in ${((Date.now() - session.startTime) / 1000).toFixed(1)}s · ${totalIdeas} ideas captured · stop: ${stopReason}*${modelFooter(models)}`;
+        harvest = `${harvestText}\n\n---\n*Brainstorm ran ${session.round} round(s) in ${((Date.now() - session.startTime) / 1000).toFixed(1)}s · ${totalIdeas} ideas captured · stop: ${stopReason}*${modelFooter(models)}`;
+      }
     }
 
     return { session, harvest, elapsedMs: Date.now() - session.startTime };

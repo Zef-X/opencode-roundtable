@@ -96,6 +96,28 @@ describe("roundtable engine", () => {
     expect(client.deleted).toEqual(client.created);
   });
 
+  test("returns an aborted report when synthesis is cancelled", async () => {
+    const controller = new AbortController();
+    let criticCalls = 0;
+    const client = new FakeSessionClient((call) => {
+      if (call.agent === "roundtable-critic") {
+        criticCalls++;
+        if (criticCalls === 1) return { text: CRITIC_STOP, error: null };
+        controller.abort();
+        return { text: "", error: { name: "aborted", message: "synthesis aborted" } };
+      }
+      return { text: "valid argument", tokens: { input: 10, output: 100 }, error: null };
+    });
+    const output = await handleRoundtable(
+      client,
+      loadConfig({ mode: "standard", maxRounds: 1 }),
+      { query: "Question?" },
+      controller.signal,
+    );
+    expect(output).toContain("Debate Aborted");
+    expect(output).not.toContain("Critic synthesis failed");
+  });
+
   test("degrades gracefully when every agent fails", async () => {
     const client = new FakeSessionClient(() => {
       throw new Error("provider unavailable");
@@ -143,6 +165,40 @@ describe("chorus engine", () => {
     expect(client.created).toHaveLength(4);
     expect(client.deleted).toEqual(client.created);
     expect(client.prompts.filter((p) => p.agent === "chorus-curator")).toHaveLength(2);
+  });
+
+  test("returns an aborted harvest when the curator harvest is cancelled", async () => {
+    const controller = new AbortController();
+    let curatorCalls = 0;
+    const client = new FakeSessionClient((call) => {
+      if (call.agent === "chorus-curator") {
+        curatorCalls++;
+        if (curatorCalls === 1) {
+          return {
+            text: JSON.stringify({
+              newIdeaCount: 0,
+              themes: ["theme"],
+              gems: [],
+              continueDecision: "STOP",
+              reasonIfStop: "plateau",
+              runningBrief: "Done.",
+            }),
+            error: null,
+          };
+        }
+        controller.abort();
+        return { text: "", error: { name: "aborted", message: "harvest aborted" } };
+      }
+      return { text: "A concrete idea from this lens.", tokens: { input: 10, output: 100 }, error: null };
+    });
+    const output = await handleChorus(
+      client,
+      DEFAULT_CHORUS_CONFIG,
+      { query: "Brainstorm features" },
+      controller.signal,
+    );
+    expect(output).toContain("Brainstorm Aborted");
+    expect(output).not.toContain("Idea Harvest");
   });
 
   test("aborts chorus without harvesting", async () => {

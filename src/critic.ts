@@ -256,6 +256,9 @@ export async function synthesize(
       );
 
       if (promptResult.error) {
+        if (promptResult.error.name === "aborted" || abortSignal?.aborted) {
+          return `## Debate Aborted\n\nThe debate was aborted by the user after ${ctx.roundsRun} round(s). All debate sessions were cleaned up.`;
+        }
         return `## Council Decision\n\nCritic synthesis failed: ${formatSessionError(promptResult.error)}.\n\n${ctx.fullTranscript}`;
       }
 
@@ -266,6 +269,9 @@ export async function synthesize(
       }
     }
   } catch (e) {
+    if (abortSignal?.aborted) {
+      return `## Debate Aborted\n\nThe debate was aborted by the user after ${ctx.roundsRun} round(s). All debate sessions were cleaned up.`;
+    }
     return `## Council Decision\n\nCritic synthesis failed: ${e instanceof Error ? e.message : String(e)}.\n\n${ctx.fullTranscript}`;
   }
 }
